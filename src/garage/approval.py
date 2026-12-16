@@ -29,7 +29,7 @@ from garage.store import Store
 from garage.report import READY, FIXING, LABELS, REQUEST, INCIDENT, OBSERVED, PLANNING, PROPOSED, DISPATCHED
 from garage.tracker import Tracker, IssueFeed, IssueRecord
 from garage_sdk.api import Source, ItemKind, InboxItem, IssueLink, ItemState, ClientKind, SubmitWork
-from garage.planning import planned
+from garage.planning import planned, task_parent, published_tasks
 
 
 logger = logging.getLogger(__name__)
@@ -69,22 +69,31 @@ def next_step(item: InboxItem, plans: bool = False) -> str:
 def dispatch_hold(store: Store, repo: str, plans: bool = False) -> Callable[[IssueRecord], str | None]:
     """Return the dispatcher's last check: a reason to hold a ready issue back, or None to dispatch it.
 
-    With ``plans``, an issue Garage tracks waits until its plan is written into its body. A plan's task issue never
-    starts once the request it came from was declined or cancelled.
+    With ``plans``, an issue Garage tracks waits until its plan is published. A plan's task issue waits for its
+    parent to publish it and never starts once the parent was declined or cancelled.
     """
 
     def hold(issue: IssueRecord) -> str | None:
-        task = re.fullmatch(r"(\d{1,9}):.*", issue.marker("plan-task") or "")
-        parent = store.by_issue(repo, int(task[1])) if task else None
-        if parent is not None and parent.state in {ItemState.declined, ItemState.cancelled}:
-            return f"its request #{task[1] if task else ''} was {parent.state.value}"
+        parent = task_parent(store, repo, issue)
+        if parent is not None:
+            if parent.state in {ItemState.declined, ItemState.cancelled}:
+                assert parent.issue is not None
+                return f"its request #{parent.issue.number} was {parent.state.value}"
+            if issue.number not in (published_tasks(store, parent) or []):
+                return "waiting for the plan step"
         item = store.by_issue(repo, issue.number)
         if item is None:
             return None
         if item.state in {ItemState.declined, ItemState.cancelled}:
             return f"{item.id} was {item.state.value} in Garage"
-        if plans and not planned(issue.body):
-            return "waiting for the plan step"
+        if plans:
+            if item.state not in {ItemState.approved, ItemState.running} or not planned(issue.body):
+                return "waiting for the plan step"
+            tasks = published_tasks(store, item) if parent is None else []
+            if tasks is None:
+                return "waiting for the plan step"
+            if tasks:
+                return "its plan runs on separate task issues"
         return None
 
     return hold

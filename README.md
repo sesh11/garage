@@ -134,8 +134,7 @@ calls Garage the moment an issue changes), which needs Garage reachable from the
 Dispatch (`garage dispatch`, or `garage serve` with `GARAGE_DISPATCH=1`) only starts approved issues: ones labeled
 `garage:ready-for-fix`, and never one Garage recorded as declined. Approving from the dashboard wakes the dispatcher
 in the same `garage serve` immediately; a GitHub or terminal approval wakes it on the watcher's next poll. With the
-[plan step](#plan-step-every-request-is-planned-first) on, an approved issue is planned first, and dispatch holds a
-tracked issue until its plan is in the issue body.
+[plan step](#plan-step-every-request-is-planned-first) on, dispatch holds tracked issues until their plans are published.
 
 ### Plan step: every request is planned first
 
@@ -172,7 +171,8 @@ trusted_authors = ["a-teammate"]    # GitHub logins; the repository owner is alw
 requests = true                     # plan every request; false (or GARAGE_PLAN_REQUESTS=0) dispatches approved work as before
 ```
 
-The plan step needs `GARAGE_GITHUB_TOKEN`. Untrusted text reaches the planner only after you approve it.
+The plan step needs `GARAGE_GITHUB_TOKEN`. Enable `GARAGE_INTAKE=1` to adopt GitHub-opened issues into this flow.
+Manually labeled ready issues outside Garage's inbox still dispatch as before.
 
 ### Order: "Depends on #N"
 

@@ -73,6 +73,7 @@ async def test_incident_updates_keep_the_plan() -> None:
     incident = sample_incident()
     await reporter.sync([incident])
     plan = f"{PLAN_START}\n### Plan\n1. [t1] Fix it\n{PLAN_END}"
+    tracker.issues[0] = tracker.issues[0].model_copy(update={"labels": [INCIDENT]})
     tracker.issues[0].body = replace_plan_block(tracker.issues[0].body, plan)
     assert (await reporter.sync([incident.model_copy(update={"count": 3})]))[0].startswith("update #1")
     assert tracker.issues[0].body.rstrip().endswith(plan) and tracker.issues[0].body.count(PLAN_START) == 1

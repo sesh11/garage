@@ -411,6 +411,61 @@ async def test_a_plan_left_half_published_by_a_restart_is_rolled_back(env) -> No
 
 
 @pytest.mark.asyncio
+async def test_a_restart_closes_tasks_even_before_the_plan_body_is_written(env) -> None:
+    tracker, store, _, step, _ = env
+    item_id = ask(store, tracker, ClientKind.owner)
+    item = store.get(item_id)
+    item.state = ItemState.planning
+    store.save(item, "garage-planner", "plan_started")
+    store.audit(item_id, "garage-planner", "plan_task_filed", {"issue": 2})
+    tracker.issues.append(github_issue(2, [], body="<!-- factory-plan-task: 1:t1 -->"))
+
+    assert await step.poll_once() == ["could not plan #1: Garage stopped while publishing"]
+    assert tracker.issues[1].state == "closed" and tracker.issues[1].state_reason == "not_planned"
+    assert store.get(item_id).state == ItemState.awaiting_approval
+
+
+@pytest.mark.asyncio
+async def test_dispatch_holds_released_tasks_until_split_plan_is_committed(env) -> None:
+    tracker, store, fake, step, wakes = env
+    fake.answers = [TWO_TASKS]
+    item_id = ask(store, tracker, ClientKind.owner)
+    add_labels = tracker.add_labels
+    hold = dispatch_hold(store, REPO, plans=True)
+
+    async def fail_on_second_task(number: int, labels: list[str]) -> None:
+        if number == 3 and READY in labels:
+            assert hold(tracker.issues[1]) == "waiting for the plan step"
+            raise RuntimeError("could not label second task")
+        await add_labels(number, labels)
+
+    tracker.add_labels = fail_on_second_task
+    assert await step.poll_once() == ["could not plan #1: could not label second task"]
+    assert all(READY not in issue.labels and issue.state == "closed" for issue in tracker.issues[1:])
+    assert wakes == [] and store.get(item_id).state == ItemState.awaiting_approval
+
+
+@pytest.mark.asyncio
+async def test_declining_during_label_release_is_not_overwritten(env) -> None:
+    tracker, store, fake, step, wakes = env
+    fake.answers = [ONE_TASK]
+    item_id = ask(store, tracker, ClientKind.owner)
+    add_labels = tracker.add_labels
+    approvals = Approvals(store, [ApprovalTarget("ambient-home", REPO, tracker, plans=True)])
+
+    async def decline_on_release(number: int, labels: list[str]) -> None:
+        await add_labels(number, labels)
+        if READY in labels:
+            assert dispatch_hold(store, REPO, plans=True)(tracker.issues[0]) == "waiting for the plan step"
+            await approvals.decline(approvals.find(item_id), "nithin")
+
+    tracker.add_labels = decline_on_release
+    assert await step.poll_once() == ["dropped the plan for #1: it was declined or closed while planning"]
+    assert store.get(item_id).state == ItemState.declined
+    assert not planned(tracker.issues[0].body) and READY not in tracker.issues[0].labels and wakes == []
+
+
+@pytest.mark.asyncio
 async def test_task_issues_do_not_start_once_their_request_is_declined_or_cancelled(env, tmp_path) -> None:
     tracker, store, fake, step, _ = env
     fake.answers = [TWO_TASKS]
@@ -445,6 +500,8 @@ async def test_approving_during_planning_is_refused_and_a_split_request_is_never
     assert await step.poll_once() == ["planned #1 (2 tasks): filed #2, #3"]
     assert refused and "is being planned" in refused[0]
     assert READY not in tracker.issues[0].labels
+    await tracker.add_labels(1, [READY])
+    assert dispatch_hold(store, REPO, plans=True)(tracker.issues[0]) == "its plan runs on separate task issues"
     agent = FakeAgent()
     await dispatcher(tracker, store, tmp_path, agent).poll_once()
     assert len(agent.created) == 1 and "Theme tokens" in str(agent.created[0][1]["title"])

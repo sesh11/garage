@@ -251,6 +251,10 @@ class IncidentReporter:
     async def _sync_one(self, index: dict[str, IssueRecord], incident: Incident) -> str | None:
         now = self.clock()
         issue = index.get(incident.fingerprint)
+        if issue is not None and not self.dry_run:
+            latest = await self.issues.get_issue(issue.number)
+            if latest is not None:
+                index[incident.fingerprint] = issue = latest
         title = incident_title(incident)
         if issue is None:
             return await self._open(index, incident, title, now)
@@ -267,7 +271,11 @@ class IncidentReporter:
         plan = extract_plan_block(issue.body)
         if plan is not None:
             body = replace_plan_block(body, plan)
-        became_ready = count >= incident.threshold and not {READY, PROPOSED} & set(issue.labels)
+        became_ready = (
+            count >= incident.threshold
+            and plan is None
+            and not {READY, PROPOSED, PLANNING, FIXING, DISPATCHED} & set(issue.labels)
+        )
         label = self.ready_label
         if self.dry_run:
             if became_ready:

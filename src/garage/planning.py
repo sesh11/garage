@@ -25,7 +25,7 @@ from garage_sdk import emit, scrub_text
 from garage.store import Store
 from garage.report import READY, FIXING, REQUEST, INCIDENT, PLANNING, PROPOSED, DISPATCHED
 from garage.planner import Planner, TaskGraph, render_plan
-from garage.tracker import PLAN_END, PLAN_START, Tracker, IssueRecord, replace_plan_block
+from garage.tracker import PLAN_END, PLAN_START, Tracker, IssueRecord, extract_plan_block, replace_plan_block
 from garage_sdk.api import InboxItem, ItemState, ClientKind
 from garage.dependencies import parse_dependencies
 from garage_sdk.manifest import PolicySection
@@ -36,11 +36,30 @@ logger = logging.getLogger(__name__)
 PLANNER_CLIENT = "garage-planner"
 _PLAN_BLOCK = re.compile(re.escape(PLAN_START) + r".*?" + re.escape(PLAN_END), re.DOTALL)
 _HIDDEN = re.compile(r"<!--.*?-->", re.DOTALL)
+_TASK_MARKER = re.compile(r"(\d{1,9}):.*")
 
 
 def planned(body: str) -> bool:
     """Whether an issue body already carries a Garage plan."""
-    return PLAN_START in body
+    return extract_plan_block(body) is not None
+
+
+def published_tasks(store: Store, item: InboxItem) -> list[int] | None:
+    """Return the latest plan's task issue numbers, or None if it was not published."""
+    for entry in reversed(store.history(item.id)):
+        if entry["action"] == "plan_started":
+            break
+        if entry["action"] == "planned":
+            detail = entry["detail"] if isinstance(entry["detail"], dict) else {}
+            tasks = detail.get("issues")
+            return [int(number) for number in tasks] if isinstance(tasks, list) else []
+    return None
+
+
+def task_parent(store: Store, repo: str, issue: IssueRecord) -> InboxItem | None:
+    """Find the request from which a GitHub plan task was filed."""
+    marker = _TASK_MARKER.fullmatch(issue.marker("plan-task") or "")
+    return store.by_issue(repo, int(marker[1])) if marker else None
 
 
 def with_plan(body: str, plan: str) -> str:
@@ -106,7 +125,6 @@ class PlanStep:
         self.interval_s = interval_s
         self._planner_factory = planner
         self._planner: Planner | None = None
-        self._planned: set[str] = set()
         self._wake = asyncio.Event()
 
     def poke(self) -> None:
@@ -138,19 +156,20 @@ class PlanStep:
     def _tried(self, item: InboxItem) -> bool:
         return any(entry["action"] == "plan_started" for entry in self.store.history(item.id))
 
-    def _tasks(self, item: InboxItem) -> list[int]:
+    def _interrupted_tasks(self, item: InboxItem) -> list[int]:
+        created: list[int] = []
         for entry in reversed(self.store.history(item.id)):
-            if entry["action"] == "planned":
-                detail = entry["detail"] if isinstance(entry["detail"], dict) else {}
-                tasks = detail.get("issues")
-                return [int(number) for number in tasks] if isinstance(tasks, list) else []
-        return []
+            if entry["action"] == "plan_started":
+                break
+            if entry["action"] == "plan_task_filed" and isinstance(detail := entry["detail"], dict):
+                created.append(int(detail["issue"]))
+        return list(reversed(created))
 
     async def poll_once(self) -> list[str]:
         """Plan every item that is ready for it, and close plans whose tasks are all done; return what was done."""
         done: list[str] = []
         for item in reversed(self.store.items()):
-            if not self._mine(item) or item.id in self._planned:
+            if not self._mine(item):
                 continue
             assert item.issue is not None
             if item.state == ItemState.running:
@@ -168,11 +187,19 @@ class PlanStep:
         issue = await self.tracker.get_issue(item.issue.number)
         if issue is None or issue.state != "open" or {DISPATCHED, FIXING} & set(issue.labels):
             return None
-        if planned(issue.body):
-            if item.state == ItemState.planning:
-                # Garage stopped after writing the plan but before saving it: start over cleanly.
-                return await self._rollback(item, issue.number, [], RuntimeError("Garage stopped while publishing"))
-            self._planned.add(item.id)
+        current = self.store.get(item.id)
+        if current is None or current.state not in {
+            ItemState.awaiting_approval,
+            ItemState.approved,
+            ItemState.planning,
+        }:
+            return None
+        item = current
+        created = self._interrupted_tasks(item) if item.state == ItemState.planning else []
+        if item.state == ItemState.planning and (created or planned(issue.body)):
+            return await self._rollback(item, issue.number, created, RuntimeError("Garage stopped while publishing"))
+        parent = task_parent(self.store, self.tracker.repo, issue)
+        if parent is not None or (planned(issue.body) and published_tasks(self.store, item) is not None):
             return None
         is_trusted = trusted(item, issue, self.policy, self.tracker.repo)
         if item.state == ItemState.awaiting_approval and (not is_trusted or self._tried(item)):
@@ -183,23 +210,23 @@ class PlanStep:
         """Plan one request; any failure, or a decline or close meanwhile, goes through :meth:`_rollback`."""
         number = issue.number
         approved = item.state == ItemState.approved
-        await self.tracker.add_labels(number, [PLANNING])
-        for label in (PROPOSED, READY):
-            if label in issue.labels:
-                await self.tracker.remove_label(number, label)
         item.state = ItemState.planning
         self.store.save(item, PLANNER_CLIENT, "plan_started", {"trusted": is_trusted, "approved": approved})
         emit("factory.plan_started", "factory", item=item.id, issue=number, trusted=is_trusted)
         why = "Approved" if approved else ("Trusted request" if is_trusted else "Request")
         created: list[int] = []
         try:
+            await self.tracker.add_labels(number, [PLANNING])
+            for label in (PROPOSED, READY):
+                if label in issue.labels:
+                    await self.tracker.remove_label(number, label)
             if self._planner is None:
                 self._planner = self._planner_factory()
             graph = await self._planner.plan(plan_text(issue))
             latest = await self._still_wanted(item, number)
             if latest is None:
                 return await self._rollback(item, number, created, None)
-            result, state, detail = await self._publish(latest, graph, why, created)
+            result, state, detail = await self._publish(item, latest, graph, why, created)
             final = await self._still_wanted(item, number)
             if final is None:
                 return await self._rollback(item, number, created, None)
@@ -208,11 +235,12 @@ class PlanStep:
             if created and READY in final.labels:
                 await self.tracker.remove_label(number, READY)  # a split request is built by its task issues
             await self.tracker.remove_label(number, PLANNING)
+            if await self._still_wanted(item, number) is None:
+                return await self._rollback(item, number, created, None)
         except Exception as exc:
             return await self._rollback(item, number, created, exc)
         item.state = state
         self.store.save(item, PLANNER_CLIENT, "planned", detail)
-        self._planned.discard(item.id)
         emit("factory.planned", "factory", item=item.id, issue=number, tasks=len(graph.tasks))
         if self.on_ready is not None:
             self.on_ready()
@@ -220,14 +248,14 @@ class PlanStep:
 
     async def _still_wanted(self, item: InboxItem, number: int) -> IssueRecord | None:
         """Return the open issue while its item is still wanted; None once it was declined, cancelled or closed."""
+        latest = await self.tracker.get_issue(number)
         current = self.store.get(item.id)
         if current is None or current.state in {ItemState.declined, ItemState.cancelled, ItemState.done}:
             return None
-        latest = await self.tracker.get_issue(number)
         return latest if latest is not None and latest.state == "open" else None
 
     async def _publish(
-        self, issue: IssueRecord, graph: TaskGraph, why: str, created: list[int]
+        self, item: InboxItem, issue: IssueRecord, graph: TaskGraph, why: str, created: list[int]
     ) -> tuple[str, ItemState, dict[str, object]]:
         """Post the plan and file its task issues, appending each to ``created`` as it is filed.
 
@@ -252,6 +280,7 @@ class PlanStep:
             )
             numbers[task.id] = filed.number
             created.append(filed.number)
+            self.store.audit(item.id, PLANNER_CLIENT, "plan_task_filed", {"issue": filed.number})
         listing = "\n".join(f"- `{task.id}` #{numbers[task.id]}: {scrub_text(task.title)}" for task in ordered)
         await self.tracker.update_issue(
             number, body=with_plan(issue.body, f"### Plan\n\n{rendered}\n\nTask issues:\n{listing}")
@@ -284,6 +313,7 @@ class PlanStep:
                 undone.append(step)
 
         for task_issue in created:
+            await attempt(f"remove {READY} from #{task_issue}", self.tracker.remove_label(task_issue, READY))
             await attempt(
                 f"close task issue #{task_issue}",
                 self.tracker.update_issue(task_issue, state="closed", state_reason="not_planned"),
@@ -304,8 +334,15 @@ class PlanStep:
         detail: dict[str, object] = {"closed": created}
         if undone:
             detail["not_undone"] = undone
-        if error is None:
-            self.store.save(self.store.get(item.id) or item, PLANNER_CLIENT, "plan_dropped", detail)
+        current = self.store.get(item.id) or item
+        if (
+            error is None
+            or current.state in {ItemState.declined, ItemState.cancelled, ItemState.done}
+            or (issue is not None and issue.state == "closed")
+        ):
+            if current.state not in {ItemState.declined, ItemState.cancelled, ItemState.done}:
+                current.state = ItemState.declined
+            self.store.save(current, PLANNER_CLIENT, "plan_dropped", detail)
             emit("factory.plan_dropped", "factory", item=item.id, issue=number)
             return f"dropped the plan for #{number}: it was declined or closed while planning"
         reason = scrub_text(str(error) or type(error).__name__)[:500]
@@ -320,15 +357,17 @@ class PlanStep:
                 f"`{READY}` to plan it again from scratch, or close this issue to decline.",
             ),
         )
-        item.state = ItemState.awaiting_approval
-        self.store.save(item, PLANNER_CLIENT, "plan_failed", {"error": reason, **detail})
+        current = self.store.get(item.id) or item
+        if current.state not in {ItemState.declined, ItemState.cancelled, ItemState.done}:
+            current.state = ItemState.awaiting_approval
+        self.store.save(current, PLANNER_CLIENT, "plan_failed", {"error": reason, **detail})
         emit("factory.plan_failed", "factory", "warning", item=item.id, issue=number, error=reason)
         return f"could not plan #{number}: {reason}"
 
     async def _finish(self, item: InboxItem) -> str | None:
         """Close a split plan's issue once every task issue is closed as completed."""
         assert item.issue is not None
-        tasks = self._tasks(item)
+        tasks = published_tasks(self.store, item)
         if not tasks:
             return None
         for task in tasks:
@@ -336,11 +375,20 @@ class PlanStep:
             if found is None or found.state != "closed" or found.state_reason not in (None, "completed"):
                 return None
         issue = await self.tracker.get_issue(item.issue.number)
+        current = self.store.get(item.id)
+        if (
+            current is None
+            or current.state != ItemState.running
+            or (issue is not None and issue.state_reason == "not_planned")
+        ):
+            return None
         if issue is not None and issue.state == "open":
             refs = ", ".join(f"#{task}" for task in tasks)
             await self.tracker.comment(item.issue.number, f"Every task is done ({refs}). Closing as completed.")
             await self.tracker.update_issue(item.issue.number, state="closed", state_reason="completed")
-        item.state = ItemState.done
-        self.store.save(item, PLANNER_CLIENT, "plan_done", {"issues": tasks})
-        self._planned.add(item.id)
+        current = self.store.get(item.id)
+        if current is None or current.state != ItemState.running:
+            return None
+        current.state = ItemState.done
+        self.store.save(current, PLANNER_CLIENT, "plan_done", {"issues": tasks})
         return f"closed #{item.issue.number}: every task is done"
