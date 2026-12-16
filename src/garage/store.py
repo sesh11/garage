@@ -230,6 +230,11 @@ class Store:
             ).fetchall()
         return {row["item_id"]: {**dict(row), "detail": json.loads(row["detail"])} for row in rows}
 
+    def audit(self, item_id: str, client: str, action: str, detail: dict[str, object]) -> None:
+        """Append an audit record without changing the item."""
+        with self.connection() as db:
+            self._audit(db, client, action, item_id, detail)
+
     def save(self, item: InboxItem, client: str, action: str, detail: dict[str, object] | None = None) -> None:
         """Persist mutable fields and their audit record atomically."""
         item.updated_at = datetime.now(timezone.utc)
