@@ -13,7 +13,7 @@ from collections.abc import Callable
 import httpx
 from pydantic import Field, BaseModel
 
-from garage_sdk import emit, scrub_text
+from garage_sdk import emit, scrub_text, redact_text
 from garage.report import READY, FIXING, LABELS, BLOCKED, DISPATCHED
 from garage.tracker import (
     ATTEMPTS_END,
@@ -33,7 +33,7 @@ from garage_sdk.manifest import Manifest
 
 logger = logging.getLogger(__name__)
 
-MAX_BODY_CHARS = 6000
+MAX_BODY_CHARS = 65_536
 OUTPUT_SCHEMA: dict[str, object] = {
     "type": "object",
     "properties": {
@@ -127,13 +127,9 @@ def _replace_prompt_values(text: str, *, repo: str, issue: int, outpost: str, co
 
 def build_fix_prompt(issue: IssueRecord, repo: str, manifest: Manifest) -> str:
     """Build a scrubbed, manifest-driven prompt for a coding-agent fix session."""
-    body = (
-        "\n".join(scrub_text(line) for line in issue.body.splitlines())
-        if ATTEMPTS_START in issue.body
-        else scrub_text(issue.body)
-    ).strip()
-    if len(body) > MAX_BODY_CHARS:
-        body = body[:MAX_BODY_CHARS] + "\n[... truncated]"
+    if len(issue.body) > MAX_BODY_CHARS:
+        raise ValueError(f"Issue body exceeds {MAX_BODY_CHARS} characters; refusing partial dispatch")
+    body = redact_text(issue.body).strip()
     outpost = manifest.dispatch.outpost or ""
     base = manifest.dispatch.base_branch
     protected = base if base == "main" else f"{base} or main"

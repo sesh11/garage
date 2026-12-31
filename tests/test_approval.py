@@ -419,3 +419,30 @@ async def test_github_last_actor_reads_issue_events() -> None:
         assert await github.last_actor(5, "labeled", READY) == "sesh11"
         assert await github.last_actor(5, "closed") == "closer"
         assert await github.last_actor(5, "reopened") is None
+
+
+async def test_intake_preserves_long_existing_issue(setup) -> None:
+    tracker, store, watcher, _, _ = setup
+    long = issue(40)
+    long.body = "review every line\n" * 2000 + "last acceptance criterion"
+    tracker.issues = [long]
+    await watcher.poll_once()
+    assert store.items()[0].text == long.title + "\n\n" + long.body
+    assert PROPOSED in long.labels
+
+
+async def test_dispatch_holds_a_clipped_historical_request(setup) -> None:
+    tracker, store, _, _, _ = setup
+    text = "a" * 6500 + " final criterion"
+    item, _ = store.submit("cli", ClientKind.owner, SubmitWork(id="test", text=text), REPO)
+    filed = await RequestLogger(tracker, needs_approval=False).file(
+        Request(id=item.id, request=text, created_at=item.created_at, repository=REPO)
+    )
+    assert filed
+    item.issue = IssueLink(number=filed.number, url=filed.url)
+    item.state = ItemState.approved
+    store.save(item, "cli", "file_success")
+    hold = dispatch_hold(store, REPO)
+    assert hold(filed) is None
+    filed.body = filed.body.replace(text, text[:500] + "…")
+    assert "differs from the inbox" in (hold(filed) or "")

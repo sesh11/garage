@@ -7,7 +7,7 @@ from conftest import FakeTracker
 from pydantic import ValidationError
 from test_report import sample_incident
 
-from garage.ui import create_app
+from garage.ui import MAX_REQUEST_BODY_BYTES, create_app
 from garage.store import Store
 from garage.report import REQUEST, PROPOSED, RequestLogger, IncidentReporter
 from garage.tracker import IssueRecord
@@ -71,7 +71,9 @@ async def test_inbox_routes(tmp_path: Path) -> None:
         client.headers["Authorization"] = f"Bearer {owner}"
         assert (await client.get("/v1/items")).json() == {"items": [], "next_cursor": None}
         assert (await client.post("/v1/items", json={"id": "x", "text": " "})).status_code == 422
-        assert (await client.post("/v1/items", json={"id": "x", "text": "a" * 17000})).status_code == 413
+        assert (
+            await client.post("/v1/items", json={"id": "x", "text": "a" * MAX_REQUEST_BODY_BYTES})
+        ).status_code == 413
         assert (await client.get("/v1/items", headers={"Origin": "http://evil"})).status_code == 403
         first = await client.post("/v1/items", json={"id": "x", "text": "hello"})
         assert first.status_code == 201
@@ -167,3 +169,31 @@ async def test_incident_callback() -> None:
     dry = IncidentReporter(FakeTracker("o/r"), dry_run=True, on_filed=on_filed)
     await dry.sync([incident])
     assert len(calls) == 2
+
+
+async def test_long_requests_keep_unicode_through_api_and_bridge(tmp_path: Path) -> None:
+    from garage_sdk.api import MAX_REQUEST_CHARS
+
+    store = Store(tmp_path / "garage.db")
+    token = store.add_client("test", ClientKind.owner)
+    tracker = FakeTracker("test/repo")
+    app = create_app(store=store, bridge=RequestBridge(RequestLogger(tracker)))
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 1))
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+        for i, (path, field) in enumerate([("/v1/items", "text"), ("/api/requests", "request")]):
+            text = "🚀" * (MAX_REQUEST_CHARS - 5) + "\nend\n"
+            payload = {"id": f"long-{i}", field: text, "created_at": "2026-01-01T00:00:00Z"}
+            headers = {"Content-Type": "application/json"}
+            if i == 0:
+                payload["repo"] = tracker.repo
+                headers["Authorization"] = f"Bearer {token}"
+            else:
+                payload["repository"] = tracker.repo
+            response = await client.post(path, content=json.dumps(payload), headers=headers)
+            assert response.status_code in (200, 201)
+            assert tracker.issues[-1].body.endswith("\n")
+            assert "> " + text.replace("\nend\n", "\n> end\n>\n\n") in tracker.issues[-1].body
+            payload.update({"id": f"over-{i}", field: text + "!"})
+            assert (await client.post(path, json=payload, headers=headers)).status_code == 422
+        assert len(tracker.creates) == 2
+        assert [item.text for item in store.items()] == [text, text]

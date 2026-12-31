@@ -2,6 +2,10 @@
 
 ## Implemented
 
+- Requests accept 30,000 characters including selected context. The issue and dispatch prompt retain
+  the full redacted request, separate from bounded telemetry and titles. The running service reports
+  this capability as `full_request_chars` on `/api/health`.
+
 - A SQLite inbox, per-client hashed tokens, `/v1/items` submit/list/get/cancel endpoints,
   and SDK v1 models with committed JSON schemas. CLI clients and items commands read
   the same database. Legacy submissions and reported incidents also enter the inbox.

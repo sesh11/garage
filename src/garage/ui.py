@@ -19,7 +19,15 @@ from garage_sdk import emit
 from garage.store import UNASSIGNED, Store
 from garage.report import IncidentReporter
 from garage.tracker import IssueRecord
-from garage_sdk.api import IssueLink, ItemState, ClientKind, SubmitWork, ProjectInfo, normalize_project
+from garage_sdk.api import (
+    MAX_REQUEST_CHARS,
+    IssueLink,
+    ItemState,
+    ClientKind,
+    SubmitWork,
+    ProjectInfo,
+    normalize_project,
+)
 from garage.approval import Approvals, ApprovalError, describe, initial_state
 from garage.requests import Request as GarageRequest
 from garage.requests import RequestBridge
@@ -28,14 +36,15 @@ from garage.incidents.base import Detector, Incident, parse_duration
 
 
 logger = logging.getLogger(__name__)
-MAX_REQUEST_BODY_BYTES = 16384
+# A JSON-escaped supplementary Unicode scalar takes 12 bytes.
+MAX_REQUEST_BODY_BYTES = 12 * MAX_REQUEST_CHARS + 16_384
 
 
 class _RequestIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")
-    request: str = Field(min_length=1, max_length=4000)
+    request: str = Field(min_length=1, max_length=MAX_REQUEST_CHARS)
     created_at: AwareDatetime
     repository: str | None = Field(default=None, min_length=1, max_length=300)
     project: str | None = Field(default=None, min_length=1, max_length=64)
@@ -112,6 +121,7 @@ def create_app(
     async def health() -> dict[str, object]:
         return {
             "ok": True,
+            "full_request_chars": MAX_REQUEST_CHARS,
             "detector": detector_names(shown),
             "reporting": any(entry.reporter is not None for entry in shown),
             "projects": [entry.name for entry in shown if entry.name is not None],

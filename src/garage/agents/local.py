@@ -113,6 +113,7 @@ class LocalAgent:
         base_branch: str = "main",
         cli_path: str | None = None,
         model: str | None = None,
+        claude_effort: str | None = None,
         allowed_tools: str = "Read,Edit,Write,Bash,Glob,Grep",
         timeout_s: float = 3600,
         max_concurrent: int = 2,
@@ -129,6 +130,7 @@ class LocalAgent:
         self.base_branch = base_branch
         self.cli_path = cli_path or ("codex" if agent == "codex" else "claude")
         self.model = model
+        self.claude_effort = claude_effort
         self.allowed_tools = allowed_tools
         self.timeout_s = timeout_s
         self.max_concurrent = max_concurrent
@@ -212,6 +214,8 @@ class LocalAgent:
                 ]
                 if self.model:
                     command += ["--model", self.model]
+                if self.claude_effort:
+                    command += ["--effort", self.claude_effort]
             config: dict[str, object] = {
                 "agent": self.agent,
                 "branch": branch,
@@ -224,6 +228,7 @@ class LocalAgent:
                 "grace_s": self.grace_s,
                 "no_push": self.no_push,
                 "base_branch": self.base_branch,
+                "review_head": _git(worktree, "rev-parse", "HEAD"),
                 "github_repo": self.github.repo if self.github else None,
             }
             _save(directory / "run.json", config)

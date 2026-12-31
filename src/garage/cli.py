@@ -51,6 +51,7 @@ from garage.agents.base import CodingAgent
 from garage.agents.devin import DevinClient
 from garage.agents.local import LocalAgent
 from garage.incidents.base import Detector, Incident, parse_duration
+from garage.mac_credentials import service_credentials
 from garage.incidents.monitor import IncidentMonitor
 from garage.incidents.registry import build_detector
 
@@ -287,6 +288,7 @@ def _serve(
 ) -> int:
     """Serve every project from one process: one inbox, one dashboard, per-project monitors and dispatchers."""
     projects = [projects] if isinstance(projects, GarageSettings) else list(projects)
+    projects = service_credentials(projects)
     shared = projects[0]
     store = Store(shared.data_dir / "garage.db")
     tagged = store.tag_projects({project.repo.lower(): project.project for project in projects if project.project})

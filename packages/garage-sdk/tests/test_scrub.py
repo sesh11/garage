@@ -68,3 +68,12 @@ def test_scrub_patterns_and_harmless_values() -> None:
 
 def test_current_home_path_is_replaced() -> None:
     assert scrub_text(str(Path.home() / "secret.txt")) == "~/secret.txt"
+
+
+def test_redact_text_preserves_the_tail_but_telemetry_stays_bounded() -> None:
+    from garage_sdk import redact_text
+
+    start = "Long public request 🚀 " * 400
+    text = start + "alice@example.com and ghp_AbCdEf1234567890\nlast line"
+    assert redact_text(text) == start + "<email> and <secret>\nlast line"
+    assert scrub_text(text) == start[:500] + "…"

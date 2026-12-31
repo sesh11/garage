@@ -121,6 +121,15 @@ async def finish(runner: LocalAgent, run_id: str) -> SessionState:
     raise AssertionError("run did not finish")
 
 
+async def test_claude_model_selection(repo: Path, tmp_path: Path, fake_cli: Path) -> None:
+    runner = agent(repo, tmp_path, fake_cli, "claude-code", model="fixture-model", claude_effort="high")
+    run_id = await start(runner)
+    assert (await finish(runner, run_id)).status == "finished"
+    args = json.loads((tmp_path / "data" / "worktrees" / run_id / "args.json").read_text())
+    assert args[args.index("--model") + 1] == "fixture-model"
+    assert args[args.index("--effort") + 1] == "high"
+
+
 @pytest.mark.parametrize("name", ["codex", "claude-code"])
 async def test_worktree_result_and_restart(repo: Path, tmp_path: Path, fake_cli: Path, name: str) -> None:
     original = git(repo, "rev-parse", "HEAD")

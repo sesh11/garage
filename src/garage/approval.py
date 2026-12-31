@@ -21,11 +21,11 @@ from datetime import datetime, timezone, timedelta
 from dataclasses import dataclass
 from collections.abc import Callable, Sequence
 
-from pydantic import BaseModel
+from pydantic import Field, BaseModel
 
-from garage_sdk import emit
+from garage_sdk import emit, redact_text
 from garage.store import Store
-from garage.report import READY, FIXING, LABELS, REQUEST, INCIDENT, OBSERVED, PROPOSED, DISPATCHED
+from garage.report import READY, FIXING, LABELS, REQUEST, INCIDENT, OBSERVED, PROPOSED, DISPATCHED, quote_request
 from garage.tracker import Tracker, IssueFeed, IssueRecord
 from garage_sdk.api import Source, ItemKind, InboxItem, IssueLink, ItemState, ClientKind, SubmitWork
 
@@ -38,6 +38,12 @@ BEFORE_APPROVAL = frozenset(
 FINISHED = frozenset({ItemState.done, ItemState.declined, ItemState.cancelled})
 GITHUB_CLIENT = "github"
 MONITOR_CLIENT = "garage-monitor"
+
+
+class _GitHubWork(SubmitWork):
+    """Already-filed issues include a title and template outside the submission budget."""
+
+    text: str = Field(min_length=1)
 
 
 class ApprovalError(Exception):
@@ -75,6 +81,12 @@ def dispatch_hold(store: Store, repo: str) -> Callable[[IssueRecord], str | None
             return None
         if item.state in {ItemState.declined, ItemState.cancelled}:
             return f"{item.id} was {item.state.value} in Garage"
+        # Never silently run a shortened historical request or inject private inbox
+        # text to repair it. A retry can prepend an attempts block to a complete issue.
+        if item.kind == ItemKind.ask and item.submitted_by != GITHUB_CLIENT and issue.marker("request") == item.id:
+            expected = quote_request(redact_text(item.text))
+            if f"\n\n{expected}\n\n" not in issue.body:
+                return f"{item.id} request differs from the inbox; review the issue before dispatch"
         step = next_step(item)
         return None if step == "dispatch" else f"waiting for the {step} step"
 
@@ -373,10 +385,10 @@ class IssueWatcher:
         kind = ItemKind.incident if fingerprint else ItemKind.ask
         client, trust = (MONITOR_CLIENT, ClientKind.agent) if fingerprint else (GITHUB_CLIENT, ClientKind.public)
         text = issue.title if fingerprint else f"{issue.title}\n\n{issue.body}".strip()
-        work = SubmitWork(
+        work = _GitHubWork(
             id=fingerprint or f"github-{self.tracker.repo.replace('/', '-')}-{issue.number}",
             kind=kind,
-            text=text[:4000],
+            text=text,
             repo=self.tracker.repo,
             created_at=issue.created_at,
             source=Source(client="github", channel=issue.author),

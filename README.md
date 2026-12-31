@@ -374,6 +374,16 @@ A project has one repository today. API responses list `repos` so a project span
 
 ## Request bridge
 
+Requests submitted via the CLI, bridge or inbox accept up to **30,000 Unicode code points** including any
+attached context in the text. The HTTP envelope is limited to 376,384 bytes to cover JSON escapes.
+The issue title is a short preview. Garage redacts sensitive patterns throughout the full body,
+quotes the request line by line, and passes the complete redacted issue to dispatch, including on retries.
+Telemetry fields retain their 500-character cap. The inbox keeps the original text locally.
+An oversized rendered issue or dispatch body fails instead of starting a partial task.
+For a linked Garage submission with an intact request marker, a mismatch between the quoted request and
+the redacted inbox text holds dispatch for review. Garage never silently restores private text from the inbox.
+Check `GET /api/health` for `full_request_chars` on the running service before enabling long requests in a client.
+
 Bridge calls require a loopback client address, including status GETs; the optional bearer token also protects them.
 If `GARAGE_BRIDGE_TOKEN` is set, send `Authorization: Bearer <token>`. This is not hosted authentication.
 Submit an ID, request text, timezone-aware `created_at`, and a matching `repository` to `POST /api/requests`.
@@ -434,6 +444,14 @@ arbitrary commands as your user. A worktree isolates git changes, not filesystem
 tasks/repositories. Cloud execution and live question relays are deferred.
 
 ## Running Garage on your Mac
+
+On macOS, `garage serve` optionally loads GitHub and Devin credentials from the login Keychain at startup.
+In Garage for Mac, explicitly select **Use this key for background dispatch** per connector. This applies to
+every project in the service. The service reads the choices from
+`~/Library/Application Support/Garage for Mac/Connectors.json`. It skips custom connectors and keeps
+existing environment defaults for connectors without opt-in. If a selected key cannot be read, that credential
+is unavailable. Grant access and restart the service. Sharing a Devin key selects its saved organization
+and the standard Devin API host. This does not enable dispatch or change approval policies.
 
 Garage serves every project in one always-on process on port `8770`. A **LaunchAgent** is macOS's way to start a
 program in the background when you log in and restart it if it stops. A **uv tool** is a command-line program
