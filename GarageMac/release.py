@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Publish one local GarageMac preview, then promote that exact revision."""
-import ctypes
-import fcntl
-import json
+
 import os
-from pathlib import Path
-import plistlib
-import subprocess
 import sys
-import tempfile
+import json
 import time
+import fcntl
+import ctypes
+import plistlib
+import tempfile
+import subprocess
+from pathlib import Path
+
 
 HERE = Path(__file__).resolve().parent
 
@@ -28,18 +30,25 @@ def require(condition, message):
 
 
 def clean(tree, revision):
-    require(git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=tree) == str(COMMON),
-            "Preview belongs to another repository.")
-    require(git("rev-parse", "HEAD", cwd=tree) == revision and not git("status", "--porcelain", cwd=tree),
-            f"Changed checkout at {tree}. Commit intended edits and preview again.")
+    require(
+        git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=tree) == str(COMMON),
+        "Preview belongs to another repository.",
+    )
+    require(
+        git("rev-parse", "HEAD", cwd=tree) == revision and not git("status", "--porcelain", cwd=tree),
+        f"Changed checkout at {tree}. Commit intended edits and preview again.",
+    )
 
 
 def check_bundle(app, revision, dev):
     subprocess.run(["codesign", "--verify", "--strict", app], check=True)
     info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
-    require(info["CFBundleIdentifier"] == ("com.sesh11.GarageMac.dev" if dev else "com.sesh11.GarageMac")
-            and info["CFBundleExecutable"] == ("GarageDev" if dev else "Garage")
-            and info["GarageRevision"] == revision, "Wrong bundle identity or revision. Preview again.")
+    require(
+        info["CFBundleIdentifier"] == ("com.sesh11.GarageMac.dev" if dev else "com.sesh11.GarageMac")
+        and info["CFBundleExecutable"] == ("GarageDev" if dev else "Garage")
+        and info["GarageRevision"] == revision,
+        "Wrong bundle identity or revision. Preview again.",
+    )
     return info["CFBundleShortVersionString"]
 
 
@@ -63,7 +72,7 @@ def preview():
         for _ in range(50):
             if subprocess.run(["pgrep", "-x", "GarageDev"], stdout=subprocess.DEVNULL).returncode:
                 break
-            time.sleep(.2)
+            time.sleep(0.2)
         else:
             raise SystemExit("Previous Garage Dev is still open.")
     app = Path(output("./build.sh"))
@@ -71,7 +80,7 @@ def preview():
     clean(HERE, revision)
     subprocess.run(["open", app], check=True)
     tmp = RECORD.with_suffix(".tmp")
-    tmp.write_text(json.dumps(dict(tree=str(HERE), revision=revision)))
+    tmp.write_text(json.dumps({"tree": str(HERE), "revision": revision}))
     tmp.replace(RECORD)
     print(f"Garage Dev opened from {HERE} at {revision}")
 
@@ -87,8 +96,10 @@ def promote():
     main = git("rev-parse", "main")
     require(git("branch", "--show-current", cwd=ROOT) == "develop-1.4", "Restore the development checkout first.")
     clean(ROOT, base)
-    require("branch refs/heads/main" not in git("worktree", "list", "--porcelain").splitlines(),
-            "Main is checked out elsewhere. Leave that checkout intact and inspect it.")
+    require(
+        "branch refs/heads/main" not in git("worktree", "list", "--porcelain").splitlines(),
+        "Main is checked out elsewhere. Leave that checkout intact and inspect it.",
+    )
     for previous in (base, main):
         subprocess.run(["git", "merge-base", "--is-ancestor", previous, revision], cwd=ROOT, check=True)
     for script in ("./test.sh", "./test-window.sh"):
@@ -108,8 +119,9 @@ def promote():
     check_bundle(incoming, revision, False)
     subprocess.run(["git", "merge", "--ff-only", revision], cwd=ROOT, check=True)
     require(git("rev-parse", "HEAD", cwd=ROOT) == revision, "Development branch moved.")
-    subprocess.run(["git", "update-ref", "-m", "Promote Garage Dev", "refs/heads/main", revision, main],
-                   cwd=ROOT, check=True)
+    subprocess.run(
+        ["git", "update-ref", "-m", "Promote Garage Dev", "refs/heads/main", revision, main], cwd=ROOT, check=True
+    )
     exchange(incoming, target)
     if incoming.exists():
         incoming.rename(previous)
@@ -122,7 +134,7 @@ def promote():
 if __name__ == "__main__":
     require(sys.argv[1:] in (["preview"], ["promote"]), "Usage: ./release.py preview|promote")
     COMMON = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir"))
-    ROOT = COMMON.parent
+    ROOT = COMMON.parent / git("rev-parse", "--show-prefix")
     BUILD = ROOT / "build"
     BUILD.mkdir(exist_ok=True)
     RECORD = BUILD / "preview.json"

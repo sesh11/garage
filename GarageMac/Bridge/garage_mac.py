@@ -1,17 +1,18 @@
 """One JSON exchange per invocation, using the installed Garage virtual environment."""
 
-import asyncio
-import contextlib
 import io
-import json
 import os
-from pathlib import Path
 import re
-import shutil
-import sqlite3
-import subprocess
 import sys
+import json
+import shutil
+import asyncio
+import sqlite3
+import contextlib
+import subprocess
+from pathlib import Path
 from datetime import datetime, timezone
+
 
 # Use the tested Python Garage snapshot packaged with this app, never a checkout
 # selected by the user. Dependencies still come from the uv tool interpreter.
@@ -21,17 +22,18 @@ if engine.is_dir():
 
 import httpx
 from dotenv import load_dotenv
+
 from garage import cli
-from garage.agents.local import LocalAgent, LocalCapacityError
+from garage_sdk import scrub_text, redact_text
+from garage.github import GitHubIssues
+from garage.report import DEFAULT_REQUEST_ATTRIBUTION, quote_request, render_request_body, render_request_title
+from garage.tracker import IssueRecord
+from garage_sdk.api import MAX_REQUEST_CHARS, SubmitWork
 from garage.approval import describe
 from garage.dispatch import OUTPUT_SCHEMA, build_fix_prompt
-from garage.github import GitHubIssues
 from garage.projects import load_projects
-from garage.report import quote_request, render_request_body, render_request_title, DEFAULT_REQUEST_ATTRIBUTION
 from garage.requests import Request
-from garage.tracker import IssueRecord
-from garage_sdk import scrub_text, redact_text
-from garage_sdk.api import MAX_REQUEST_CHARS, SubmitWork
+from garage.agents.local import LocalAgent, LocalCapacityError
 
 
 class Refused(Exception):
@@ -111,9 +113,7 @@ def ledger(s):
     path = s.dispatch_ledger
     if not path.exists():
         return {}
-    return {
-        r["issue"]: r for r in json.loads(path.read_text())["records"] if r.get("project") in (s.project, None)
-    }
+    return {r["issue"]: r for r in json.loads(path.read_text())["records"] if r.get("project") in (s.project, None)}
 
 
 def inbox(s):
@@ -144,7 +144,8 @@ def inbox(s):
                     state=item["state"],
                     author=item["submitted_by"],
                     sourceLogin=(json.loads(item["source"] or "null") or {}).get("channel")
-                    if item["submitted_by"] == "github" else None,
+                    if item["submitted_by"] == "github"
+                    else None,
                     created=datetime.fromisoformat(item["created_at"]).timestamp(),
                     status=record.get("status") or record.get("state"),
                     outcome=record.get("outcome"),
@@ -172,9 +173,7 @@ async def check_prompt(s, issue, expected):
             response = await http.get(f"http://127.0.0.1:{s.port}/api/health")
             response.raise_for_status()
             health = response.json()
-        compatible = health.get("full_request_chars") == MAX_REQUEST_CHARS and s.project in health.get(
-            "projects", []
-        )
+        compatible = health.get("full_request_chars") == MAX_REQUEST_CHARS and s.project in health.get("projects", [])
     except (httpx.HTTPError, ValueError, TypeError, AttributeError):
         compatible = False
     require(
@@ -193,24 +192,18 @@ async def preview(s, text):
         f"Garage accepts {MAX_REQUEST_CHARS:,} characters including context. The draft is unchanged.",
     )
     require("\r" not in text, "Convert carriage returns to line feeds before filing. The draft is unchanged.")
-    require(
-        redact_text(text) == text, "Garage would redact private data in this request. Review the selected text."
-    )
+    require(redact_text(text) == text, "Garage would redact private data in this request. Review the selected text.")
     # The #40 brief quotes examples of future plan delimiters and a placeholder.
     # Never permit real attempt, routing, or numeric priority markers.
     prose = re.sub(r"`<!-- garage-(?:plan:(?:start|end)|priority: N) -->`", "", text)
-    require(
-        not re.search(r"<!--\s*(?:garage|factory)-", prose, re.I), "Remove Garage control markers before filing."
-    )
+    require(not re.search(r"<!--\s*(?:garage|factory)-", prose, re.I), "Remove Garage control markers before filing.")
     SubmitWork(id="preview", text=text, project=s.project, repo=s.repo)
     now = datetime.now(timezone.utc)
     request = Request(id="item_" + "a" * 16, request=text, created_at=now, project=s.project, repository=s.repo)
     body = render_request_body(
         request, s.manifest.report.request_attribution or DEFAULT_REQUEST_ATTRIBUTION, needs_approval=True
     )
-    issue = IssueRecord(
-        number=1, url="preview", title="Preview", state="open", body=body, labels=[], created_at=now
-    )
+    issue = IssueRecord(number=1, url="preview", title="Preview", state="open", body=body, labels=[], created_at=now)
     expected = "\n\n" + quote_request(text) + "\n\n"
     require(expected in body, "Issue renderer changed the request.")
     await check_prompt(s, issue, expected)
@@ -227,9 +220,7 @@ async def ask(s, text):
     require(item and item.text == text and item.project == s.project, "Inbox verification failed. Check Garage.")
     result = dict(item=item.id, state=item.state.value)
     if code or not item.issue:
-        return dict(
-            result, warning="Saved in Garage, but filing was not confirmed. Check the daily cap and inbox."
-        )
+        return dict(result, warning="Saved in Garage, but filing was not confirmed. Check the daily cap and inbox.")
     issue = await GitHubIssues(s.repo, s.github_token).get_issue(item.issue.number)
     require(
         issue and "\n\n" + quote_request(text) + "\n\n" in issue.body,
@@ -306,11 +297,11 @@ async def decide(s, q):
         # Only the running server can hold a session grant. Never send Keychain credentials to it.
         require(re.fullmatch(r"item_[a-f0-9]+", row["item"]), "Invalid Garage item.")
         async with httpx.AsyncClient(trust_env=False, timeout=30) as http:
-            response = await http.post(
-                f"http://127.0.0.1:{s.port}/api/items/{row['item']}/approve-session", json={}
-            )
-        require(response.is_success and response.json().get("state") == "approved",
-                "Session approval was not confirmed. Refresh the inbox and check the Garage service.")
+            response = await http.post(f"http://127.0.0.1:{s.port}/api/items/{row['item']}/approve-session", json={})
+        require(
+            response.is_success and response.json().get("state") == "approved",
+            "Session approval was not confirmed. Refresh the inbox and check the Garage service.",
+        )
         return {}
     code = await cli._decide([s], row["item"], s.project, approve)
     require(code == 0, "Garage declined the operation. Refresh the inbox.")
@@ -448,9 +439,7 @@ async def fetch_context(q):
     elif kind == "devin":
         key = key or os.getenv("DEVIN_API_KEY", "")
         org = c.get("organization") or os.getenv("DEVIN_ORG_ID", "")
-        require(
-            key and re.fullmatch(r"[\w-]{1,128}", org, re.ASCII), "Save a Devin key and organization ID first."
-        )
+        require(key and re.fullmatch(r"[\w-]{1,128}", org, re.ASCII), "Save a Devin key and organization ID first.")
         match = re.fullmatch(r"(?:https://app\.devin\.ai/sessions/)?([A-Za-z0-9_-]{1,160})/?", ref)
         require(match, "Enter an existing Devin session ID or session URL.")
         url = f"https://api.devin.ai/v3/organizations/{org}/sessions/{match[1]}"
@@ -502,9 +491,7 @@ async def fetch_context(q):
         elif kind == "devin":
             session = json.loads(raw)
             title = session.get("title") or f"Devin · {match[1]}"
-            summary = (
-                (session.get("structured_output") or {}).get("summary") or session.get("status_detail") or ""
-            )
+            summary = (session.get("structured_output") or {}).get("summary") or session.get("status_detail") or ""
             body = f"{session['status']}\n\n{summary}"
         else:
             title = c["name"]
@@ -556,9 +543,7 @@ async def handle(q):
     if op == "issuePolicy":
         return await issue_policy(settings(q), q.get("issueMode"))
     if op == "sync":
-        return dict(
-            items=inbox(settings(q)) if q["repo"] else [], ready=checkout(q["path"], q["repo"], q["base"])
-        )
+        return dict(items=inbox(settings(q)) if q["repo"] else [], ready=checkout(q["path"], q["repo"], q["base"]))
     if op in ("approve", "decline"):
         return await decide(settings(q), q)
     if op == "poll":

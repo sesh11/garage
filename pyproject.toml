@@ -70,6 +70,10 @@ line-ending = "auto"
 
 [tool.ruff.lint.per-file-ignores]
 "**/tests/**/*.py" = ["D"]
+# The native bridge loads bundled modules before importing the engine.
+"GarageMac/Bridge/*.py" = ["D", "E402", "C408"]
+"GarageMac/Tests/*.py" = ["D", "E402", "C408"]
+"GarageMac/release.py" = ["D"]
 
 [tool.mypy]
 python_version = "3.12"

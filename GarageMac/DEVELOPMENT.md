@@ -1,3 +1,7 @@
+# Building from the combined repository
+
+Run `uv sync --locked` at the repository root, then `cd GarageMac`. Use `./build.sh` for Dev and `./build.sh production` for a staged production build. Both package the engine from this checkout. The local promotion instructions below require a primary checkout on develop-1.4 and a local main branch. Promotion does not publish to GitHub. Follow [the GitHub workflow](../CONTRIBUTING.md) separately.
+
 # Releasing Garage from Garage
 
 1. In the green Garage app, choose **Garage for Mac** and start a Codex chat for the feature. This project points at GarageMac on develop-1.4. The separate **garage** project is the Python service.

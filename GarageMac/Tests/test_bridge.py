@@ -1,21 +1,23 @@
-import asyncio
-import contextlib
-from datetime import datetime, timezone
 import io
-import json
 import os
-from pathlib import Path
-import subprocess
 import sys
+import json
+import asyncio
 import tempfile
 import unittest
+import contextlib
+import subprocess
+from pathlib import Path
+from datetime import datetime, timezone
 from unittest.mock import patch
+
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Bridge"))
 engine = Path(os.environ["GARAGE_PYTHON_ROOT"])
 sys.path[:0] = [str(engine / "src"), str(engine / "packages/garage-sdk/src")]
-import garage_mac as bridge
 import httpx
+import garage_mac as bridge
+
 from garage.report import LABELS
 
 
@@ -280,10 +282,15 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(request.url.params["project"], "fixture")
                 self.assertEqual(request.url.params["mode"], "auto")
                 return httpx.Response(200, json={"ok": True})
-            return httpx.Response(200, json={"policies": [
-                {"project": "elsewhere", "mode": "ask", "grants": []},
-                {"project": "fixture", "mode": "auto", "grants": []},
-            ]})
+            return httpx.Response(
+                200,
+                json={
+                    "policies": [
+                        {"project": "elsewhere", "mode": "ask", "grants": []},
+                        {"project": "fixture", "mode": "auto", "grants": []},
+                    ]
+                },
+            )
 
         with patch.object(httpx.AsyncClient, "_transport_for_url", return_value=httpx.MockTransport(respond)):
             result = await bridge.handle(dict(self.q, op="issuePolicy", issueMode="auto"))
@@ -431,9 +438,7 @@ class RoundTrip(unittest.TestCase):
                 root = Path(tmp)
                 garage = root / ".garage"
                 garage.mkdir()
-                (garage / "projects.toml").write_text(
-                    '[[project]]\nname="fixture"\nrepo="test/repo"\nagent="devin"\n'
-                )
+                (garage / "projects.toml").write_text('[[project]]\nname="fixture"\nrepo="test/repo"\nagent="devin"\n')
                 (garage / ".env").write_text(
                     "GARAGE_DISPATCH=true\nGARAGE_GITHUB_TOKEN=fake\nDEVIN_API_KEY=fake\nDEVIN_ORG_ID=fake-org\n"
                 )
@@ -442,9 +447,7 @@ class RoundTrip(unittest.TestCase):
                 if name == "issue40":
                     self.assertEqual(text, original)
                 else:
-                    memory = (
-                        "Keep tests offline. Verify the complete Unicode payload 🚀.\n" * 65 + "Last memory line."
-                    )
+                    memory = "Keep tests offline. Verify the complete Unicode payload 🚀.\n" * 65 + "Last memory line."
                     self.assertEqual(
                         text, "Project memory — Test guidance\n" + memory + "\n\nCurrent request\n" + original
                     )
@@ -463,7 +466,7 @@ class RoundTrip(unittest.TestCase):
                         httpx.AsyncClient, "_transport_for_url", return_value=httpx.MockTransport(self.respond)
                     ),
                 ):
-                    from garage.ui import create_app, UiProject
+                    from garage.ui import UiProject, create_app
 
                     async def health():
                         app = create_app(projects=[UiProject("fixture", None, None)])
@@ -472,9 +475,7 @@ class RoundTrip(unittest.TestCase):
                         ) as c:
                             return (await c.get("/api/health")).json()
 
-                    with patch.object(
-                        httpx.AsyncClient, "_transport_for_url", lambda client, url: client._transport
-                    ):
+                    with patch.object(httpx.AsyncClient, "_transport_for_url", lambda client, url: client._transport):
                         self.health = asyncio.run(health())
                     self.assertEqual(call("preview"), {})
                     self.assertIsNone(self.issue)
@@ -505,14 +506,10 @@ class RoundTrip(unittest.TestCase):
                     self.assertIn("project:fixture", sent["tags"])
                     self.assertIn("<<<\n" + bridge.redact_text(body).strip() + "\n>>>", sent["prompt"])
                     recovered = (
-                        sent["prompt"]
-                        .split("Filed automatically by garage.\n\n", 1)[1]
-                        .split("\n\nRequest `", 1)[0]
+                        sent["prompt"].split("Filed automatically by garage.\n\n", 1)[1].split("\n\nRequest `", 1)[0]
                     )
                     self.assertEqual(recovered, quoted)
-                    self.assertEqual(
-                        "\n".join(line[2:] for line in recovered.split("\n")).encode(), text.encode()
-                    )
+                    self.assertEqual("\n".join(line[2:] for line in recovered.split("\n")).encode(), text.encode())
                     self.assertEqual(call("sync")["items"][0]["session"], "https://example.invalid/fake")
                     print(
                         f"{name}: {len(text)} characters, {len(text.encode())} UTF-8 bytes, issue {len(body)}, Devin prompt {len(sent['prompt'])}, exact match"

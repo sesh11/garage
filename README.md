@@ -1,5 +1,7 @@
 # Garage
 
+[Garage for Mac 1.4](GarageMac/README.md) · [Development and GitHub workflow](CONTRIBUTING.md)
+
 Garage aims to be a control loop between a running app and coding agents: turn problems and requests into useful
 work, get a human's approval, build and test a fix, release it, then check that it really worked. The intended loop is
 **intake → triage → plan → human approve → build → test → release → confirm**, reopening work if the problem returns.
