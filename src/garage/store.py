@@ -107,6 +107,7 @@ class Store:
     def _item(row: sqlite3.Row) -> InboxItem:
         data = dict(row)
         data.pop("issue_number")
+        data.pop("position", None)
         for key in ("repos", "source", "context", "issue", "run"):
             data[key] = json.loads(data[key]) if data[key] is not None else None
         return InboxItem.model_validate(data)
@@ -220,6 +221,24 @@ class Store:
                 "SELECT at,client,action,detail FROM audit WHERE item_id=? ORDER BY id", (item_id,)
             ).fetchall()
         return [{**dict(row), "detail": json.loads(row["detail"])} for row in rows]
+
+    def audit_position(self) -> int:
+        """Return the current end of the audit log, independent of client-supplied timestamps."""
+        with self.connection() as db:
+            return int(db.execute("SELECT COALESCE(MAX(id), 0) FROM audit").fetchone()[0])
+
+    def proposals_since(self, position: int) -> list[tuple[int, InboxItem]]:
+        """Read new proposals in order, excluding reopened work and previous decisions."""
+        with self.connection() as db:
+            rows = db.execute(
+                "SELECT audit.id AS position, items.* FROM audit JOIN items ON items.id=audit.item_id "
+                "WHERE audit.id>? AND audit.action='state_change' AND items.state='awaiting_approval' "
+                "AND json_extract(audit.detail, '$.to')='awaiting_approval' "
+                "AND NOT EXISTS (SELECT 1 FROM audit prior WHERE prior.item_id=items.id "
+                "AND prior.action IN ('approve','decline','github_reopened')) ORDER BY audit.id",
+                (position,),
+            )
+            return [(row["position"], self._item(row)) for row in rows]
 
     def last_decisions(self) -> dict[str, dict[str, object]]:
         """Return each item's latest approve or decline audit entry, keyed by item id."""

@@ -30,7 +30,18 @@
     label { margin-left: 10px; }
     #waiting-section { border: 1px solid #d9a20088; border-radius: 8px; margin-top: 18px; padding: 4px 12px 10px; }
     #waiting-section h2 { margin-top: 10px; }
-    #waiting td:last-child { white-space: nowrap; }
+    #permissions, .prompt { border: 1px solid #8885; border-radius: 8px; padding: 12px; margin-top: 16px; }
+    #permissions h2, .prompt h2 { margin: 0 0 8px; }
+    .policy { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 6px 0; }
+    .policy strong { overflow-wrap: anywhere; }
+    .policy .meta { flex: 1 1 220px; }
+    .prompt h2 { overflow-wrap: anywhere; }
+    .prompt .meta { overflow-wrap: anywhere; }
+    .prompt details { margin-bottom: 12px; }
+    .prompt pre { background: #8881; max-height: 24rem; padding: 10px; overflow-wrap: anywhere; }
+    #waiting td { overflow-wrap: anywhere; }
+    #waiting td:last-child { min-width: 130px; }
+    #permission-error { margin-top: 6px; }
     button { border: 1px solid #8888; border-radius: 6px; cursor: pointer; font: inherit; margin: 0 4px 4px 0; padding: 5px 10px; }
     button.approve { background: #2a984d; border-color: #2a984d; color: #fff; }
     button:disabled { cursor: default; opacity: .5; }
@@ -40,6 +51,11 @@
       th:nth-child(1) { width: 20%; } th:nth-child(2) { width: auto; }
       th:nth-child(3), td:nth-child(3) { display: none; }
       th:nth-child(4) { width: 24%; } th:nth-child(5) { width: 26%; }
+      #waiting-section table, #waiting, #waiting tr, #waiting td { display: block; }
+      #waiting-section thead { display: none; }
+      #waiting td { border: none; padding: 3px; width: auto; }
+      #waiting tr { border-top: 1px solid #8884; padding: 10px 0; }
+      #waiting td:nth-child(3) { color: #888; font-size: .9rem; }
     }
   </style>
 </head>
@@ -64,9 +80,17 @@
     </label>
     </div>
   </header>
+  <section id="permissions" hidden>
+    <h2>Issue approvals</h2>
+    <div class="meta">Applies to new proposals until Garage restarts. Changing a mode clears that project's session approvals.</div>
+    <div id="policies"></div>
+    <div id="codex-modes"></div>
+  </section>
+  <div id="codex-prompts"></div>
+  <div id="permission-error" class="error" role="alert"></div>
   <section id="waiting-section" hidden>
     <h2>Waiting for you</h2>
-    <div class="meta">No coding agent starts until you approve. On GitHub: add <code>garage:ready-for-fix</code> to
+    <div class="meta">Approve for this session also covers new work of the same kind from the same source in this project. On GitHub, add <code>garage:ready-for-fix</code> to
       approve, close the issue to decline.</div>
     <table>
       <thead><tr><th>Project</th><th>Item</th><th>From</th><th>Issue</th><th>Decide</th></tr></thead>
@@ -196,6 +220,140 @@
       link.textContent = "#" + item.issue.number;
       return link;
     }
+    const modes = {
+      ask: ["Ask every time", "Review each proposal unless a session approval applies."],
+      auto: ["Auto", "Approve owner submissions. Other sources still need approval."],
+      "full-access": ["Full access", "Approve all new proposals, including public GitHub issues."],
+      bypass: ["Triage disabled", "The manifest sends new work directly to dispatch."],
+    };
+    const codexModes = {
+      never: ["Never ask", "Keep the workspace sandbox and deny actions that need approval."],
+      "read-only": ["Read-only", "Ask before changes outside the read-only sandbox."],
+      auto: ["Auto", "Allow workspace edits and commands. Ask for additional access."],
+      "auto-review": ["Approve for me", "Let Codex review eligible requests."],
+      "full-access": ["Full access", "Run without sandbox restrictions or approval prompts."],
+    };
+    const choices = {
+      once: "Approve once", turn: "Approve for this turn", session: "Approve for this session",
+      always: "Always allow this prefix", "allow-host": "Always allow host", "deny-host": "Always deny host",
+      decline: "Decline", cancel: "Cancel turn",
+    };
+    function add(parent, tag, text, className = "") {
+      const node = document.createElement(tag);
+      node.textContent = text;
+      node.className = className;
+      parent.appendChild(node);
+      return node;
+    }
+    let lastPermissions = "";
+    let policies = [];
+    async function changePermission(url, control) {
+      const error = document.getElementById("permission-error");
+      control.disabled = true;
+      error.textContent = "";
+      try {
+        const response = await fetch(url, {method: "POST", headers: {"Content-Type":"application/json"}, body:"{}"});
+        if (!response.ok) error.textContent = (await response.json()).error || response.statusText;
+      } catch (exc) {
+        error.textContent = String(exc);
+      }
+      lastPermissions = "";
+      refresh();
+    }
+    function renderPermissions(data, project) {
+      const snapshot = JSON.stringify([data, project]);
+      if (snapshot === lastPermissions) return;
+      lastPermissions = snapshot;
+      policies = data.policies;
+      const list = document.getElementById("policies");
+      list.replaceChildren();
+      policies.filter(p => !project || p.project === project).forEach(p => {
+        const row = add(list, "div", "", "policy");
+        add(row, "strong", p.project);
+        const select = add(row, "select", "");
+        select.setAttribute("aria-label", "Issue approvals for " + p.project);
+        const update = (mode, control) => changePermission("/api/approvals/mode?" +
+          new URLSearchParams({project:p.project, mode}), control);
+        Object.keys(modes).filter(key => key !== "bypass" || p.mode === key).forEach(key => {
+          add(select, "option", modes[key][0]).value = key;
+        });
+        select.value = p.mode;
+        select.disabled = p.mode === "bypass";
+        select.onchange = () => {
+          if (select.value === "full-access" && !confirm("Automatically dispatch all new proposals for " +
+              p.project + ", including public GitHub issues, until Garage restarts?")) {
+            select.value = p.mode;
+            return;
+          }
+          update(select.value, select);
+        };
+        add(row, "span", modes[p.mode][1], "meta");
+        if (p.grants.length) {
+          const grants = add(list, "div", "", "policy");
+          add(grants, "span", "Approved for this session · " + p.grants.map(
+            ([client, trust, kind, author]) => (author ? client + " @" + author : client) + " (" + kind + ")"
+          ).join(", "), "meta");
+          const reset = add(grants, "button", "Clear session approvals");
+          reset.onclick = () => update(p.mode, reset);
+        }
+      });
+      document.getElementById("permissions").hidden = !list.childElementCount;
+      const codex = document.getElementById("codex-modes");
+      codex.replaceChildren();
+      Object.entries(data.codex).filter(([name]) => !project || name === project).forEach(([name, mode]) => {
+        if (!codex.childElementCount) add(codex, "h2", "Codex permissions for new runs");
+        const row = add(codex, "div", "", "policy");
+        add(row, "strong", name);
+        const select = add(row, "select", "");
+        select.setAttribute("aria-label", "Codex permissions for " + name);
+        Object.keys(codexModes).forEach(key => add(select, "option", codexModes[key][0]).value = key);
+        select.value = mode;
+        select.onchange = () => {
+          if (select.value === "full-access" && !confirm("Disable the Codex sandbox and approvals for future " +
+              name + " runs? Commands can access files and secrets on this machine and use the network.")) {
+            select.value = mode;
+            return;
+          }
+          changePermission("/api/approvals/codex?" + new URLSearchParams({project:name, mode:select.value}), select);
+        };
+        add(row, "span", codexModes[mode][1], "meta");
+      });
+      const prompts = document.getElementById("codex-prompts");
+      prompts.replaceChildren();
+      data.prompts.filter(p => !project || (p.project || "_unassigned") === project).forEach(p => {
+        const card = add(prompts, "section", "", "prompt");
+        add(card, "h2", "Codex approval · " + p.title);
+        const d = p.details;
+        add(card, "div", [p.project, codexModes[p.mode][0], "Run " + p.run.slice(0, 8), d.cwd].filter(Boolean).join(" · "), "meta");
+        if (d.reason) add(card, "p", d.reason);
+        if (d.networkApprovalContext) {
+          const network = d.networkApprovalContext;
+          add(card, "pre", network.protocol + "://" + network.host + (network.port ? ":" + network.port : ""));
+        }
+        if (d.command) add(card, "pre", d.command);
+        if (d.grantRoot) add(card, "pre", "Write access to " + d.grantRoot);
+        (d.changes || []).forEach(change => {
+          add(card, "pre", change.path + "\n" + (change.diff || JSON.stringify(change.kind)));
+        });
+        if (d.permissions || d.additionalPermissions) {
+          add(card, "pre", JSON.stringify(d.permissions || d.additionalPermissions, null, 2));
+        }
+        if (p.choices.includes("always")) add(card, "pre", "Proposed command prefix " + JSON.stringify(d.proposedExecpolicyAmendment));
+        if (d.proposedNetworkPolicyAmendments) add(card, "pre", JSON.stringify(d.proposedNetworkPolicyAmendments, null, 2));
+        const details = add(card, "details", "");
+        add(details, "summary", "Full request");
+        add(details, "pre", JSON.stringify(d, null, 2));
+        details.open = !(d.command || d.networkApprovalContext || d.changes?.length || d.permissions || d.grantRoot);
+        p.choices.forEach(choice => {
+          const button = add(card, "button", choices[choice], choice === "once" ? "approve" : "");
+          button.onclick = () => {
+            if (["always","allow-host","deny-host"].includes(choice) &&
+                !confirm("Save this rule in Codex for future sessions?")) return;
+            changePermission("/api/runs/" + p.run + "/approvals/" + p.id + "/" + choice, button);
+          };
+        });
+      });
+    }
     async function decide(item, decision) {
       pending.add(item.id);
       failures.delete(item.id);
@@ -221,9 +379,16 @@
         const cells = row.querySelectorAll("td");
         cells[0].textContent = item.project || "(no project)";
         cells[1].textContent = item.text.length > 280 ? item.text.slice(0, 280) + "…" : item.text;
-        cells[2].textContent = item.submitted_by;
+        const fromGitHub = item.source?.client === "github" || item.submitted_by === "github";
+        const author = fromGitHub ? item.source?.channel : "";
+        cells[2].textContent = item.submitted_by + (author ? " @" + author : "") + " · " + item.kind;
         cells[3].appendChild(issueLink(item));
-        [["approve", "Approve"], ["decline", "Decline"]].forEach(([decision, label]) => {
+        const actions = [["approve", "Approve once"]];
+        if ((!fromGitHub || author) && policies.some(p => p.project === (item.project || item.repos[0]?.full_name) && p.mode !== "bypass")) {
+          actions.push(["approve-session", "Approve for this session"]);
+        }
+        actions.push(["decline", "Decline"]);
+        actions.forEach(([decision, label]) => {
           const button = document.createElement("button");
           button.className = decision;
           button.textContent = label;
@@ -268,6 +433,8 @@
         (project && project !== "_unassigned" ? "&project=" + encodeURIComponent(project) : "");
       renderIncidents(project === "_unassigned" ? {incidents: [], detector: null} :
         await (await fetch("/api/incidents" + incidentQuery)).json());
+      const permissions = await fetch("/api/approvals");
+      if (permissions.ok) renderPermissions(await permissions.json(), project);
       const items = await fetch("/api/items" + (project ? "?project=" + encodeURIComponent(project) : ""));
       const listed = items.ok ? (await items.json()).items : [];
       renderWaiting(listed);

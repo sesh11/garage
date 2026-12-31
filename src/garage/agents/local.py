@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict
 from garage_sdk import scrub_text
 from garage.github import GitHubIssues
 from garage.agents.base import SessionState, SessionStatus, CreatedSession
+from garage.agents._codex import MODES, Message
 
 
 BUILD_LEFTOVERS = frozenset(
@@ -101,6 +102,42 @@ async def _publish_lock(path: Path) -> AsyncIterator[None]:
         yield
 
 
+def pending_approvals(directory: Path) -> list[Message]:
+    """List live prompts. A run's supervisor owns the deadline and cancellation markers."""
+    paths = list((directory / "approvals").glob("*.pending"))
+    if not paths or any((directory / marker).exists() for marker in ("exit_code", "cancelled", "expired")):
+        return []
+    config = json.loads((directory / "run.json").read_text())
+    if not _alive(config) or time.time() - config["started_at"] >= config["timeout_s"]:
+        return []
+    pending = []
+    for path in sorted(paths):
+        try:
+            pending.append(json.loads(path.read_text()))
+        except FileNotFoundError:
+            continue
+    return pending
+
+
+def answer_approval(data_dir: Path, run_id: str, request_id: str, decision: str) -> None:
+    """Claim one pending decision atomically, even when CLI and dashboard race."""
+    if len(run_id) != 32 or any(c not in "0123456789abcdef" for c in run_id):
+        raise ValueError("invalid run id")
+    directory = data_dir / "runs" / run_id
+    for prompt in pending_approvals(directory):
+        if prompt["id"] != request_id:
+            continue
+        if decision not in prompt["choices"]:
+            raise ValueError("decision not offered for this request")
+        path = directory / "approvals" / (request_id + ".pending")
+        try:
+            path.rename(path.with_suffix("." + decision))
+            return
+        except FileNotFoundError:
+            break
+    raise ValueError("approval is no longer pending")
+
+
 class LocalAgent:
     """Shared local runner, with CLI-specific command and event adapters."""
 
@@ -114,6 +151,7 @@ class LocalAgent:
         cli_path: str | None = None,
         model: str | None = None,
         claude_effort: str | None = None,
+        codex_mode: str = "never",
         allowed_tools: str = "Read,Edit,Write,Bash,Glob,Grep",
         timeout_s: float = 3600,
         max_concurrent: int = 2,
@@ -129,6 +167,9 @@ class LocalAgent:
         self.data_dir = data_dir.expanduser().resolve()
         self.base_branch = base_branch
         self.cli_path = cli_path or ("codex" if agent == "codex" else "claude")
+        if codex_mode not in MODES:
+            raise ValueError(f"Codex approval mode must be one of {', '.join(MODES)}")
+        self.codex_mode = codex_mode
         self.model = model
         self.claude_effort = claude_effort
         self.allowed_tools = allowed_tools
@@ -180,7 +221,9 @@ class LocalAgent:
             schema = dict(structured_output_schema)
             schema["additionalProperties"] = False
             (directory / "schema.json").write_text(json.dumps(schema))
-            if self.agent == "codex":
+            if self.agent == "codex" and self.codex_mode in {"auto", "read-only", "auto-review"}:
+                command = [self.cli_path, "app-server"]
+            elif self.agent == "codex":
                 command = [
                     self.cli_path,
                     "exec",
@@ -188,7 +231,9 @@ class LocalAgent:
                     "-C",
                     str(worktree),
                     "-s",
-                    "workspace-write",
+                    "danger-full-access" if self.codex_mode == "full-access" else "workspace-write",
+                    "-c",
+                    'approval_policy="never"',
                     "--output-schema",
                     str(directory / "schema.json"),
                     "-o",
@@ -223,6 +268,8 @@ class LocalAgent:
                 "title": title,
                 "project": next((tag.removeprefix("project:") for tag in tags if tag.startswith("project:")), None),
                 "command": command,
+                "model": self.model,
+                "codex_mode": self.codex_mode if self.agent == "codex" else None,
                 "started_at": time.time(),
                 "timeout_s": self.timeout_s,
                 "grace_s": self.grace_s,
@@ -301,6 +348,8 @@ class LocalAgent:
         config["takeover_command"] = takeover
         config["agent_session_id"] = own_id
         detail = f"branch: {config['branch']}; takeover: {takeover or 'pending CLI session id'}"
+        if config.get("codex_mode"):
+            detail += f"; permissions: {config['codex_mode']}"
         if error_detail:
             detail += f"; CLI notices: {scrub_text(error_detail)}"
         state = SessionState(session_id=session_id, status="working", status_detail=detail)
@@ -313,6 +362,10 @@ class LocalAgent:
             if time.time() - config["started_at"] > config["timeout_s"]:
                 await self.cancel_session(session_id, expired=True)
                 state.status = "expired"
+            elif pending := pending_approvals(directory):
+                state.status = "blocked"
+                state.status_detail = f"{detail}; awaiting approval"
+                state.approvals = pending
         elif failed or not (directory / "exit_code").exists() or (directory / "exit_code").read_text() != "0":
             state.status = "failed"
             stderr = _stderr_tail(directory)

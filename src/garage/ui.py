@@ -5,6 +5,7 @@ import json
 import getpass
 import logging
 import ipaddress
+from typing import Literal
 from pathlib import Path
 from datetime import datetime, timezone
 from dataclasses import dataclass
@@ -32,6 +33,8 @@ from garage.approval import Approvals, ApprovalError, describe, initial_state
 from garage.requests import Request as GarageRequest
 from garage.requests import RequestBridge
 from garage_sdk.events import EventLog
+from garage.agents.local import LocalAgent, answer_approval, pending_approvals
+from garage.agents._codex import MODES
 from garage.incidents.base import Detector, Incident, parse_duration
 
 
@@ -71,6 +74,7 @@ class UiProject:
     detector: Detector | None
     reporter: IncidentReporter | None = None
     info: ProjectInfo | None = None
+    codex: LocalAgent | None = None
 
 
 def create_app(
@@ -261,6 +265,74 @@ def create_app(
                 return JSONResponse(status_code=415, content={"error": "content type must be application/json"})
         return None
 
+    @app.get("/api/approvals", response_model=None)
+    async def permissions(request: Request) -> dict[str, object] | JSONResponse:
+        """Show the server's temporary grants and live local Codex requests."""
+        denied = check_bridge_request(request, bridge_auth=False)
+        if denied is not None:
+            return denied
+        policies = [
+            {"project": t.name or t.repo, "mode": t.mode, "grants": list(t.grants)}
+            for t in (approvals.targets if approvals else [])
+        ]
+        prompts = []
+        if store:
+            for folder in (store.path.parent / "runs").glob("*/approvals"):
+                directory = folder.parent
+                for prompt in pending_approvals(directory):
+                    config = json.loads((directory / "run.json").read_text())
+                    prompts.append(
+                        {
+                            **prompt,
+                            "run": directory.name,
+                            "project": config.get("project"),
+                            "title": config["title"],
+                            "mode": config["codex_mode"],
+                        }
+                    )
+        modes = {p.name: p.codex.codex_mode for p in shown if p.name and p.codex}
+        return {"policies": policies, "prompts": prompts, "codex": modes}
+
+    @app.post("/api/approvals/codex", response_model=None)
+    async def codex_mode(request: Request, project: str, mode: str) -> dict[str, bool] | JSONResponse:
+        """Choose permissions for future Codex runs from one project's dispatcher."""
+        denied = check_bridge_request(request, require_json=True, bridge_auth=False)
+        if denied is not None:
+            return denied
+        agent = next((p.codex for p in shown if p.name == project), None)
+        if agent is None or mode not in MODES:
+            return JSONResponse(status_code=409, content={"error": "unknown project or Codex mode"})
+        agent.codex_mode = mode
+        return {"ok": True}
+
+    @app.post("/api/approvals/mode", response_model=None)
+    async def set_mode(request: Request, project: str, mode: str) -> dict[str, bool] | JSONResponse:
+        """Set a project's intake mode until the server exits."""
+        denied = check_bridge_request(request, require_json=True, bridge_auth=False)
+        if denied is not None:
+            return denied
+        if approvals is None:
+            return JSONResponse(status_code=503, content={"error": "approvals unavailable"})
+        try:
+            await approvals.set_mode(project, mode)
+        except ApprovalError as exc:
+            return JSONResponse(status_code=409, content={"error": str(exc)})
+        return {"ok": True}
+
+    @app.post("/api/runs/{run_id}/approvals/{prompt_id}/{decision}", response_model=None)
+    async def answer(request: Request, run_id: str, prompt_id: str, decision: str) -> dict[str, bool] | JSONResponse:
+        """Answer a single live Codex prompt."""
+        denied = check_bridge_request(request, require_json=True, bridge_auth=False)
+        if denied is not None:
+            return denied
+        if store is None:
+            return JSONResponse(status_code=503, content={"error": "runs unavailable"})
+        try:
+            answer_approval(store.path.parent, run_id, prompt_id, decision)
+        except ValueError as exc:
+            return JSONResponse(status_code=409, content={"error": str(exc)})
+        return {"ok": True}
+
     @app.get("/api/items", response_model=None)
     async def item_list(
         request: Request, project: str | None = None, state: ItemState | None = None, limit: int = 200
@@ -298,12 +370,14 @@ def create_app(
         return {"history": [{**entry, "text": describe(entry)} for entry in store.history(item_id)]}
 
     @app.post("/api/items/{item_id}/{decision}", response_model=None)
-    async def decide(item_id: str, decision: str, request: Request) -> dict[str, object] | JSONResponse:
+    async def decide(
+        item_id: str, decision: str, request: Request, via: Literal["terminal", "dashboard"] = "dashboard"
+    ) -> dict[str, object] | JSONResponse:
         """Approve or decline from the dashboard's Waiting for you list; same record as GitHub and the CLI."""
         denied = check_bridge_request(request, require_json=True, bridge_auth=False)
         if denied is not None:
             return denied
-        if decision not in {"approve", "decline"}:
+        if decision not in {"approve", "approve-session", "decline"}:
             return JSONResponse(status_code=404, content={"error": "unknown action"})
         if approvals is None or store is None:
             return JSONResponse(status_code=503, content={"error": "approvals unavailable"})
@@ -311,8 +385,10 @@ def create_app(
         if item is None:
             return JSONResponse(status_code=404, content={"error": "not found"})
         try:
-            act = approvals.approve if decision == "approve" else approvals.decline
-            item = await act(item, getpass.getuser(), "dashboard")
+            if decision == "decline":
+                item = await approvals.decline(item, getpass.getuser(), "dashboard")
+            else:
+                item = await approvals.approve(item, getpass.getuser(), via, session=decision == "approve-session")
         except ApprovalError as exc:
             return JSONResponse(status_code=409, content={"error": str(exc)})
         except Exception as exc:

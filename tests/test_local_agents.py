@@ -436,3 +436,140 @@ async def test_push_failure_is_not_a_success(repo: Path, tmp_path: Path, fake_cl
     assert "publication failed: git push failed" in (state.status_detail or "")
     assert state.structured_output is None
     assert state.pull_requests == []
+
+
+@pytest.fixture
+def fake_server(tmp_path: Path) -> Path:
+    path = tmp_path / "fake-codex"
+    path.write_text(
+        f"#!{sys.executable}\n"
+        + """
+import json, sys
+from pathlib import Path
+assert sys.argv[1:] == ["app-server"]
+def read():
+    return json.loads(input())
+def send(**message):
+    print(json.dumps(message), flush=True)
+def respond(method, **result):
+    message = read()
+    assert message["method"] == method
+    send(id=message["id"], result=result)
+    return message["params"]
+respond("initialize")
+assert read()["method"] == "initialized"
+settings = respond("thread/start", thread={"id":"thread-123"})
+assert settings["cwd"] == str(Path.cwd())
+assert settings["approvalPolicy"] == "on-request"
+params = respond("turn/start", turn={"id":"turn-1"})
+assert params["threadId"] == "thread-123"
+assert "fix code" in params["input"][0]["text"]
+assert params["outputSchema"]["additionalProperties"] is False
+meta = {"threadId":"thread-123","turnId":"turn-1"}
+if settings["approvalsReviewer"] == "user":
+    send(id=5,method="item/commandExecution/requestApproval",params={
+        **meta,"command":"uv run pytest","itemId":"cmd-1","availableDecisions":["acceptForSession","decline"]})
+    assert read() == {"id":5,"result":{"decision":"acceptForSession"}}
+    send(method="item/started",params={**meta,"item":{"type":"fileChange","id":"edit","changes":[{"path":"notes.txt"}]}})
+    send(id=6,method="item/fileChange/requestApproval",params={**meta,"itemId":"edit"})
+    assert read() == {"id":6,"result":{"decision":"decline"}}
+else:
+    assert settings["approvalsReviewer"] == "auto_review"
+output = {"summary":settings["sandbox"],"pr_url":None,"test_result":"skipped","risk":"low"}
+send(method="item/completed",params={**meta,"item":{"type":"agentMessage","id":"msg","text":json.dumps(output)}})
+send(method="turn/completed",params={"threadId":"thread-123","turn":{"id":"turn-1","status":"completed"}})
+"""
+    )
+    path.chmod(0o755)
+    return path
+
+
+@pytest.mark.parametrize("mode", ["auto", "read-only", "auto-review"])
+async def test_interactive_codex_run(
+    repo: Path, tmp_path: Path, fake_server: Path, mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from garage.ui import create_app
+    from garage.store import Store
+    from garage.agents.local import answer_approval
+
+    runner = agent(repo, tmp_path, fake_server, codex_mode=mode)
+    run_id = await start(runner)
+    recovered = agent(repo, tmp_path, fake_server)
+    if mode != "auto-review":
+        blocked = await finish(recovered, run_id)
+        assert blocked.status == "blocked", blocked.status_detail
+        (prompt,) = blocked.approvals
+        assert prompt["choices"] == ["session", "decline"]
+        key = str(prompt["id"])
+        with pytest.raises(ValueError, match="not offered"):
+            answer_approval(runner.data_dir, run_id, key, "once")
+        with pytest.raises(ValueError, match="no longer pending"):
+            answer_approval(runner.data_dir, "a" * 32, key, "session")
+        monkeypatch.setenv("GARAGE_DATA_DIR", str(runner.data_dir))
+        assert cli.main(["handoff-decide", run_id, key, "session"]) == 0
+        with pytest.raises(ValueError, match="no longer pending"):
+            answer_approval(runner.data_dir, run_id, key, "session")
+        assert (await finish(recovered, run_id)).status == "blocked"
+        app = create_app(store=Store(runner.data_dir / "garage.db"))
+        with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as client:
+            (edit,) = client.get("/api/approvals").json()["prompts"]
+            assert edit["details"]["changes"] == [{"path": "notes.txt"}]
+            url = f"/api/runs/{run_id}/approvals/{edit['id']}/decline"
+            assert client.post(url, json={}, headers={"Origin": "https://other.test"}).status_code == 403
+            assert client.post(url, json={}).status_code == 200
+            assert client.post(url, json={}).status_code == 409
+    done = await finish(recovered, run_id)
+    assert done.status == "finished", done.status_detail
+    assert done.structured_output and done.structured_output["summary"] == (
+        "read-only" if mode == "read-only" else "workspace-write"
+    )
+
+
+def test_codex_rules_and_permission_scopes() -> None:
+    from garage.agents._codex import COMMAND, PERMISSIONS, decisions
+
+    prefix = ["uv", "run", "pytest"]
+    rules = decisions(COMMAND, {"proposedExecpolicyAmendment": prefix})
+    assert rules["always"] == {"decision": {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": prefix}}}
+    assert rules["cancel"] == {"decision": "cancel"}
+    assert "always" not in decisions(COMMAND, {})
+    requested = {"network": {"enabled": True}}
+    scopes = decisions(PERMISSIONS, {"permissions": requested})
+    assert scopes["session"] == {"permissions": requested, "scope": "session"}
+    assert scopes["turn"] == {"permissions": requested, "scope": "turn"}
+    assert scopes["decline"] == {"permissions": {}}
+
+
+def test_codex_dashboard_mode_is_project_scoped(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from garage.ui import UiProject, create_app
+
+    first = LocalAgent("codex", tmp_path, tmp_path)
+    second = LocalAgent("codex", tmp_path, tmp_path)
+    app = create_app(projects=[UiProject("a", None, None, codex=first), UiProject("b", None, None, codex=second)])
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as client:
+        url = "/api/approvals/codex?project=a&mode="
+        assert client.post(url + "auto", json={}, headers={"Origin": "https://other.test"}).status_code == 403
+        assert client.post(url + "invalid", json={}).status_code == 409
+        assert client.post(url + "auto", json={}).status_code == 200
+        assert client.get("/api/approvals").json()["codex"] == {"a": "auto", "b": "never"}
+        assert first.codex_mode == "auto"
+        assert second.codex_mode == "never"
+
+
+def test_approval_mode_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GARAGE_CODEX_MODE", "auto-review")
+    monkeypatch.setenv("GARAGE_APPROVAL_MODE", "auto")
+    settings = settings_from_env(example_manifest())
+    assert settings.codex_mode == "auto-review"
+    assert settings.approval_mode == "auto"
+    monkeypatch.setenv("GARAGE_APPROVAL_MODE", "invalid")
+    with pytest.raises(ValueError, match="GARAGE_APPROVAL_MODE"):
+        settings_from_env(example_manifest())
+    monkeypatch.delenv("GARAGE_APPROVAL_MODE")
+    monkeypatch.setenv("GARAGE_CODEX_MODE", "invalid")
+    with pytest.raises(ValueError, match="GARAGE_CODEX_MODE"):
+        settings_from_env(example_manifest())

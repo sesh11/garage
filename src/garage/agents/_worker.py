@@ -26,9 +26,10 @@ def main() -> None:
         with (directory / "stderr.log").open("ab", buffering=0) as stderr:
             try:
                 env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
-                process = subprocess.Popen(
-                    config["command"], cwd=config["worktree"], stdout=stdout, stderr=stderr, env=env
-                )
+                command = config["command"]
+                if config["agent"] == "codex" and command[1] == "app-server":
+                    command = [sys.executable, str(Path(__file__).with_name("_codex.py")), str(directory)]
+                process = subprocess.Popen(command, cwd=config["worktree"], stdout=stdout, stderr=stderr, env=env)
                 remaining = max(0.01, config["timeout_s"] - (time.time() - config["started_at"]))
                 try:
                     code = process.wait(timeout=remaining)

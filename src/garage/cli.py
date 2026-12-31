@@ -14,6 +14,7 @@ from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from collections.abc import Callable, Sequence
 
+import httpx
 import uvicorn
 from dotenv import find_dotenv, load_dotenv
 
@@ -49,7 +50,8 @@ from garage.settings import GarageSettings, settings_from_env
 from garage_sdk.events import Event, EventLog
 from garage.agents.base import CodingAgent
 from garage.agents.devin import DevinClient
-from garage.agents.local import LocalAgent
+from garage.agents.local import LocalAgent, answer_approval
+from garage.agents._codex import MODES
 from garage.incidents.base import Detector, Incident, parse_duration
 from garage.mac_credentials import service_credentials
 from garage.incidents.monitor import IncidentMonitor
@@ -180,6 +182,7 @@ def build_dispatcher(settings: GarageSettings, *, dry_run: bool = False, offline
             base_branch=settings.manifest.dispatch.base_branch,
             cli_path=settings.codex_path if selected == "codex" else settings.claude_path,
             model=settings.local_model,
+            codex_mode=settings.codex_mode,
             allowed_tools=settings.claude_allowed_tools,
             timeout_s=settings.local_timeout_s,
             max_concurrent=settings.local_max_concurrent,
@@ -330,6 +333,7 @@ def _serve(
                 settings.repo,
                 GitHubIssues(settings.repo, settings.github_token) if settings.github_token else None,
                 on_approved=wake,
+                mode=settings.approval_mode if settings.needs_approval else "bypass",
             )
         )
         if settings.intake:
@@ -347,9 +351,20 @@ def _serve(
                 status=dispatcher.request_status if dispatcher is not None else None,
             )
         )
-        ui_projects.append(UiProject(settings.project or None, source, detector, reporter, project_info(settings)))
+        codex = dispatcher.agent if dispatcher and settings.manifest.dispatch.agent == "codex" else None
+        ui_projects.append(
+            UiProject(
+                settings.project or None,
+                source,
+                detector,
+                reporter,
+                project_info(settings),
+                codex if isinstance(codex, LocalAgent) else None,
+            )
+        )
     bridge = RequestBridge(bridge_token=shared.bridge_token, projects=bridge_projects)
-    app = create_app(bridge=bridge, store=store, projects=ui_projects, approvals=Approvals(store, targets))
+    approvals = Approvals(store, targets)
+    app = create_app(bridge=bridge, store=store, projects=ui_projects, approvals=approvals)
     app.state.monitor = monitors[0][1] if monitors else None
     app.state.monitors = [monitor for _, monitor, _ in monitors]
 
@@ -365,6 +380,7 @@ def _serve(
                 monitor.poke()
 
     async def start_background() -> None:
+        tasks.append(asyncio.create_task(approvals.run()))
         for settings, monitor, source in monitors:
             tasks.append(asyncio.create_task(monitor.run()))
             tasks.append(asyncio.create_task(poll_events(settings, monitor, source)))
@@ -395,9 +411,11 @@ async def _handoff(args: argparse.Namespace) -> int:
         raise ValueError("task must not be empty")
     repo = os.getenv("GARAGE_REPO")
     tags: list[str] = []
+    mode = os.getenv("GARAGE_CODEX_MODE") or "never"
     if args.project is not None:
         project = only(_load(args)[0], args.project)[0]
         repo = project.repo
+        mode = project.codex_mode
         tags = [f"project:{project.project}"]
         args.repo_path = args.repo_path or project.local_repo_path or project.manifest_dir
         args.base = args.base or project.manifest.dispatch.base_branch
@@ -405,6 +423,8 @@ async def _handoff(args: argparse.Namespace) -> int:
             args.agent = project.manifest.dispatch.agent
     if args.agent is None or args.repo_path is None:
         raise ValueError("pass --agent and --repo-path, or --project for a project with a local agent and path")
+    if args.approval_mode and args.agent != "codex":
+        raise ValueError("--approval-mode requires --agent codex")
     args.base = args.base or "main"
     token = os.getenv("GARAGE_GITHUB_TOKEN")
     if not args.no_push and (not repo or not token):
@@ -416,6 +436,7 @@ async def _handoff(args: argparse.Namespace) -> int:
         base_branch=args.base,
         cli_path=os.getenv("GARAGE_CODEX_PATH" if args.agent == "codex" else "GARAGE_CLAUDE_PATH"),
         model=args.model or os.getenv("GARAGE_LOCAL_MODEL"),
+        codex_mode=args.approval_mode or mode,
         allowed_tools=os.getenv("GARAGE_CLAUDE_ALLOWED_TOOLS", "Read,Edit,Write,Bash,Glob,Grep"),
         timeout_s=parse_duration(os.getenv("GARAGE_LOCAL_TIMEOUT", "1h")).total_seconds(),
         max_concurrent=int(os.getenv("GARAGE_LOCAL_MAX_CONCURRENT", "2")),
@@ -431,12 +452,24 @@ async def _handoff(args: argparse.Namespace) -> int:
     print(f"Run: {created.session_id}\nFiles: {created.url}", flush=True)
     while True:
         state = await agent.get_session(created.session_id)
+        if state.approvals and not args.detach and sys.stdin.isatty():
+            prompt = state.approvals[0]
+            print(json.dumps(prompt["details"], indent=2))
+            choice = input(f"Codex approval {prompt['choices']}: ").strip()
+            try:
+                answer_approval(agent.data_dir, created.session_id, str(prompt["id"]), choice)
+            except ValueError as exc:
+                print(exc, file=sys.stderr)
+            continue
         if args.detach or state.status != "working":
             print(f"Status: {state.status}\n{state.status_detail}")
             print(json.dumps(state.structured_output, indent=2))
-            if args.detach:
+            if state.approvals:
+                print(json.dumps(state.approvals, indent=2))
+                print(f"Respond with: garage handoff-decide {created.session_id} REQUEST_ID DECISION")
+            if args.detach or state.approvals:
                 print("Detached. Poll with: garage handoff-status " + created.session_id)
-            return 0 if state.status in ("working", "finished") else 1
+            return 0 if state.status in ("working", "blocked", "finished") else 1
         await asyncio.sleep(0.25)
 
 
@@ -454,7 +487,7 @@ async def _handoff_status(args: argparse.Namespace) -> int:
     )
     state = await agent.get_session(args.run_id)
     print(state.model_dump_json(indent=2))
-    return 0 if state.status in ("working", "finished") else 1
+    return 0 if state.status in ("working", "blocked", "finished") else 1
 
 
 def _load(args: argparse.Namespace) -> tuple[list[GarageSettings], bool]:
@@ -581,12 +614,27 @@ async def _ask(settings: GarageSettings, text: str) -> int:
     return 0
 
 
-async def _decide(projects: Sequence[GarageSettings], ref: str, project: str | None, approve: bool) -> int:
+async def _decide(
+    projects: Sequence[GarageSettings], ref: str, project: str | None, approve: bool, session: bool = False
+) -> int:
     store = Store(projects[0].data_dir / "garage.db")
     approvals = build_approvals(projects, store)
     try:
         item = approvals.find(ref, project)
-        item = await (approvals.approve if approve else approvals.decline)(item, getpass.getuser(), "terminal")
+        if session:
+            async with httpx.AsyncClient(trust_env=False, timeout=30) as client:
+                try:
+                    response = await client.post(
+                        f"http://127.0.0.1:{projects[0].port}/api/items/{item.id}/approve-session?via=terminal",
+                        json={},
+                    )
+                except httpx.ConnectError as exc:
+                    raise ApprovalError("Start garage serve to approve for this session") from exc
+                if not response.is_success:
+                    raise ApprovalError(response.json().get("error", "could not approve for this session"))
+                item = approvals.find(item.id)
+        else:
+            item = await (approvals.approve if approve else approvals.decline)(item, getpass.getuser(), "terminal")
     except ApprovalError as exc:
         print(str(exc), file=sys.stderr)
         return 1
@@ -751,6 +799,10 @@ def main(argv: list[str] | None = None) -> int:
     plan_parser.add_argument("text", nargs="?", help="the feature description, any format; '-' or omitted reads stdin")
     for name, verb in (("approve", "approve"), ("decline", "decline")):
         decide = subparsers.add_parser(name, help=f"{verb} a proposed item (GitHub issue and inbox)")
+        if name == "approve":
+            decide.add_argument(
+                "--for-session", action="store_true", help="also approve future matching work until garage serve stops"
+            )
         decide.add_argument("--manifest", type=Path)
         decide.add_argument("--projects", type=Path, help=PROJECTS_HELP)
         decide.add_argument("--project", help="the project, when an issue number is ambiguous")
@@ -778,11 +830,16 @@ def main(argv: list[str] | None = None) -> int:
     handoff.add_argument("--manifest", type=Path)
     handoff.add_argument("--projects", type=Path, help=PROJECTS_HELP)
     handoff.add_argument("--model")
+    handoff.add_argument("--approval-mode", choices=MODES, help="Codex permissions (full-access disables sandboxing)")
     handoff.add_argument("--no-push", action="store_true")
     handoff.add_argument("--detach", action="store_true")
     handoff.add_argument("task")
     status = subparsers.add_parser("handoff-status", help="recover and poll a detached local run")
     status.add_argument("run_id")
+    answer = subparsers.add_parser("handoff-decide", help="answer a pending local Codex approval")
+    answer.add_argument("run_id")
+    answer.add_argument("request_id")
+    answer.add_argument("decision", help="one of the choices in handoff-status")
 
     service_parser = subparsers.add_parser("service", help="run Garage in the background as a macOS LaunchAgent")
     services = service_parser.add_subparsers(dest="service_command", required=True)
@@ -807,6 +864,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "handoff":
             return asyncio.run(_handoff(args))
+        if args.command == "handoff-decide":
+            answer_approval(
+                Path(os.getenv("GARAGE_DATA_DIR", "~/.garage")).expanduser(),
+                args.run_id,
+                args.request_id,
+                args.decision,
+            )
+            return 0
         if args.command == "handoff-status":
             return asyncio.run(_handoff_status(args))
         if args.command == "service":
@@ -890,7 +955,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.command in ("approve", "decline"):
             if args.project:
                 only(projects, args.project)
-            return asyncio.run(_decide(projects, args.id, args.project, args.command == "approve"))
+            return asyncio.run(
+                _decide(
+                    projects, args.id, args.project, args.command == "approve", getattr(args, "for_session", False)
+                )
+            )
         if args.command in ("report", "dispatch", "intake"):
             chosen = only(projects, args.project)
             dry_run = args.dry_run or args.offline
