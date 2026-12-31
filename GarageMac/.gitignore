@@ -1,0 +1,11 @@
+build/
+*.log
+.DS_Store
+__pycache__/
+.ruff_cache/
+.env
+.env.*
+.venv/
+.swiftpm/
+.build/
+*.xcuserstate

@@ -1,0 +1,62 @@
+#!/usr/bin/python3
+import json,sys,os
+from pathlib import Path
+
+def write(**packet):
+    print(json.dumps(packet,ensure_ascii=False),flush=True)
+def read(method=None):
+    data=json.loads(input())
+    if method: assert data["method"]==method
+    return data
+def reply(request,**result):
+    write(id=request["id"],result=result)
+def note(method,**params):
+    write(method=method,params=dict(threadId="native-42",turnId="turn-1",**params))
+
+assert sys.argv[1:]==["app-server","--listen","stdio://"]
+assert not {"GARAGE_GITHUB_TOKEN","DEVIN_API_KEY","OPENAI_API_KEY"} & os.environ.keys()
+reply(read("initialize"),userAgent="Fake Codex")
+read("initialized")
+req=read()
+cfg=req["params"]
+assert cfg["sandbox"] == "workspace-write" and cfg["approvalPolicy"] == "on-request"
+assert cfg["approvalsReviewer"] == ("auto_review" if req["method"] == "thread/resume" else "user")
+assert os.path.samefile(cfg["cwd"],".")
+resume=req["method"]=="thread/resume"
+if resume: assert cfg["threadId"]=="native-42" and Path("saved").exists()
+else: assert req["method"]=="thread/start"
+reply(req,thread=dict(id="native-42"),approvalPolicy=cfg["approvalPolicy"],approvalsReviewer=cfg["approvalsReviewer"],cwd=os.getcwd(),
+      sandbox=dict(type="workspaceWrite",networkAccess=Path("unsafe").exists()))
+req=read("turn/start")
+assert req["params"]["threadId"]=="native-42"
+text=req["params"]["input"][0]["text"]
+assert "uv run mypy" in text
+reply(req,turn=dict(id="turn-1"))
+note("turn/started",turn=dict(id="turn-1",status="inProgress"))
+if resume:
+    assert text.endswith("Continue") and "Earlier request" not in text
+    note("item/agentMessage/delta",itemId="x",delta="Resumed")
+    req=read("turn/interrupt")
+    assert req["params"]==dict(threadId="native-42",turnId="turn-1")
+    reply(req)
+    note("turn/completed",turn=dict(id="turn-1",status="interrupted"))
+else:
+    assert text.endswith("Check the worktree 🚀")
+    note("item/started",item=dict(id="c",type="commandExecution",command="git status --short"))
+    note("item/commandExecution/outputDelta",itemId="c",delta="M  Sources/Planner.swift")
+    note("item/agentMessage/delta",itemId="m",delta="Checking ")
+    note("item/agentMessage/delta",itemId="m",delta="files 🚀")
+    for i,decision in [(16,"acceptForSession"),("b","decline")]:
+        write(id=i,method="item/commandExecution/requestApproval",params=dict(threadId="native-42",turnId="turn-1",itemId="a",availableDecisions=["accept", "acceptForSession", "decline", "cancel"] if i==16 else ["accept", "decline"],command="swift test" if i==16 else "swift build",cwd=os.getcwd(),reason="Run the local test suite."))
+        assert read()==dict(id=i,result=dict(decision=decision))
+    note("item/started",item=dict(type="fileChange",id="file",changes=[dict(path="demo.txt",diff="+demo")]))
+    write(id=17,method="item/fileChange/requestApproval",params=dict(threadId="native-42",turnId="turn-1",itemId="file"))
+    assert read()==dict(id=17,result=dict(decision="acceptForSession"))
+    grants = {"network":{"enabled": True}}
+    write(id=18,method="item/permissions/requestApproval",params=dict(threadId="native-42",turnId="turn-1",itemId="grant",permissions=grants))
+    assert read()==dict(id=18,result=dict(permissions=grants,scope="session"))
+    write(id=99,method="item/commandExecution/requestApproval",params=dict(threadId="other",turnId="turn-1",command="wrong thread"))
+    assert read()==dict(id=99,result=dict(decision="decline"))
+    Path("saved").touch()
+    note("item/completed",item=dict(id="m",type="agentMessage",text="Finished 🚀",phase="final_answer"))
+    note("turn/completed",turn=dict(id="turn-1",status="completed"))
