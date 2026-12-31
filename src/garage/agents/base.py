@@ -44,6 +44,7 @@ class SessionState(BaseModel):
     pull_requests: list[_PullRequest] = Field(default_factory=list)
     structured_output: dict[str, object] | None = None
     acus_consumed: float | None = None
+    approvals: list[dict[str, object]] = Field(default_factory=list)
 
 
 class CodingAgent(Protocol):

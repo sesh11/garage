@@ -18,14 +18,14 @@ import asyncio
 import logging
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
-from dataclasses import dataclass
+from dataclasses import field, dataclass
 from collections.abc import Callable, Sequence
 
-from pydantic import BaseModel
+from pydantic import Field, BaseModel
 
-from garage_sdk import emit
+from garage_sdk import emit, redact_text
 from garage.store import Store
-from garage.report import READY, FIXING, LABELS, REQUEST, INCIDENT, OBSERVED, PROPOSED, DISPATCHED
+from garage.report import READY, FIXING, LABELS, REQUEST, INCIDENT, OBSERVED, PROPOSED, DISPATCHED, quote_request
 from garage.tracker import Tracker, IssueFeed, IssueRecord
 from garage_sdk.api import Source, ItemKind, InboxItem, IssueLink, ItemState, ClientKind, SubmitWork
 
@@ -38,6 +38,12 @@ BEFORE_APPROVAL = frozenset(
 FINISHED = frozenset({ItemState.done, ItemState.declined, ItemState.cancelled})
 GITHUB_CLIENT = "github"
 MONITOR_CLIENT = "garage-monitor"
+
+
+class _GitHubWork(SubmitWork):
+    """Already-filed issues include a title and template outside the submission budget."""
+
+    text: str = Field(min_length=1)
 
 
 class ApprovalError(Exception):
@@ -75,6 +81,12 @@ def dispatch_hold(store: Store, repo: str) -> Callable[[IssueRecord], str | None
             return None
         if item.state in {ItemState.declined, ItemState.cancelled}:
             return f"{item.id} was {item.state.value} in Garage"
+        # Never silently run a shortened historical request or inject private inbox
+        # text to repair it. A retry can prepend an attempts block to a complete issue.
+        if item.kind == ItemKind.ask and item.submitted_by != GITHUB_CLIENT and issue.marker("request") == item.id:
+            expected = quote_request(redact_text(item.text))
+            if f"\n\n{expected}\n\n" not in issue.body:
+                return f"{item.id} request differs from the inbox; review the issue before dispatch"
         step = next_step(item)
         return None if step == "dispatch" else f"waiting for the {step} step"
 
@@ -90,6 +102,20 @@ class ApprovalTarget:
     tracker: Tracker | None
     on_approved: Callable[[], None] | None = None
 
+    mode: str = "ask"
+    since: int = 0
+    grants: dict[tuple[str, ...], int] = field(default_factory=dict)
+
+
+def session_scope(item: InboxItem) -> tuple[str, ...] | None:
+    """Match the same submitter and work kind, including the issue author for GitHub intake."""
+    author = ""
+    if item.submitted_by == GITHUB_CLIENT or (item.source and item.source.client == GITHUB_CLIENT):
+        author = item.source.channel if item.source and item.source.channel else ""
+        if not author:
+            return None
+    return (item.submitted_by, item.trust.value, item.kind.value, author)
+
 
 class Approvals:
     """Approve and decline inbox items, changing the GitHub issue and the local record together."""
@@ -99,6 +125,57 @@ class Approvals:
         self.store = store
         self.targets = list(targets)
         self._lock = asyncio.Lock()
+        self._position = store.audit_position()
+
+    async def set_mode(self, project: str, mode: str) -> None:
+        """Change this server session's policy for future proposals and revoke prior grants."""
+        async with self._lock:
+            target = next((t for t in self.targets if (t.name or t.repo) == project), None)
+            if target is None or mode not in {"ask", "auto", "full-access"} or target.mode == "bypass":
+                raise ApprovalError("unknown project or unavailable approval mode")
+            target.mode = mode
+            target.since = self.store.audit_position()
+            target.grants.clear()
+
+    async def apply_policies(self) -> None:
+        """Process new proposals from all writers, including other Garage CLI processes."""
+        if not any(t.grants or t.mode in {"auto", "full-access"} for t in self.targets):
+            return
+        end = self.store.audit_position()
+        for position, item in self.store.proposals_since(self._position):
+            if position > end:
+                break
+            try:
+                async with self._lock:
+                    target = self.target(item)
+                    if not target or not target.tracker or not item.issue or not item.repos:
+                        continue
+                    if target.repo.lower() != item.repos[0].full_name or target.name != item.project:
+                        continue
+                    scope = session_scope(item)
+                    if scope and scope in target.grants and position > target.grants[scope]:
+                        via = "session"
+                    elif position > target.since and (
+                        target.mode == "full-access" or (target.mode == "auto" and item.trust == ClientKind.owner)
+                    ):
+                        via = target.mode
+                    else:
+                        continue
+                    await self._approve(item, "Garage", via, automatic=True)
+            except ApprovalError as exc:
+                logger.info("Skipping automatic approval for %s: %s", item.id, exc)
+            except Exception:
+                logger.exception("Automatic approval failed for %s; leaving it for manual review", item.id)
+        self._position = end
+
+    async def run(self) -> None:
+        """Apply temporary grants until this Garage server shuts down."""
+        while True:
+            try:
+                await self.apply_policies()
+            except Exception:
+                logger.exception("Could not read approval queue")
+            await asyncio.sleep(2)
 
     def target(self, item: InboxItem) -> ApprovalTarget | None:
         """Return the project an item belongs to, by name, else by repository."""
@@ -147,23 +224,45 @@ class Approvals:
             )
         return target, target.tracker if target is not None else None
 
-    async def approve(self, item: InboxItem, by: str, via: str = "cli") -> InboxItem:
-        """Approve: label the issue ``garage:ready-for-fix``, mark the item approved, and wake the dispatcher."""
+    async def approve(self, item: InboxItem, by: str, via: str = "cli", *, session: bool = False) -> InboxItem:
+        """Approve an item, optionally remembering its source for this server session."""
         async with self._lock:
-            item = self.store.get(item.id) or item
-            if item.state not in BEFORE_APPROVAL:
-                raise ApprovalError(f"{item.id} is {item.state.value}, not waiting for approval")
-            if item.issue is None:
-                raise ApprovalError(f"{item.id} has no GitHub issue yet; file it first (garage assign {item.id})")
-            target, tracker = self._tracker(item)
-            assert tracker is not None
-            await tracker.add_labels(item.issue.number, [READY])
-            await tracker.remove_label(item.issue.number, PROPOSED)
-            await tracker.comment(item.issue.number, f"Approved by {by} from the Garage {via}. {_after(item)}")
-            item.state = ItemState.approved
-            self.store.save(item, by, "approve", {"via": via})
+            return await self._approve(item, by, via, session=session)
+
+    async def _approve(
+        self, item: InboxItem, by: str, via: str, *, session: bool = False, automatic: bool = False
+    ) -> InboxItem:
+        item = self.store.get(item.id) or item
+        if item.state not in BEFORE_APPROVAL or ((session or automatic) and item.state != ItemState.awaiting_approval):
+            raise ApprovalError(f"{item.id} is {item.state.value}, not waiting for approval")
+        if item.issue is None:
+            raise ApprovalError(f"{item.id} has no GitHub issue yet; file it first (garage assign {item.id})")
+        target, tracker = self._tracker(item)
+        assert tracker is not None and target is not None
+        scope = session_scope(item)
+        if session and (not scope or target.mode == "bypass"):
+            raise ApprovalError("session approval unavailable for this source")
+        if automatic or session:
+            issue = await tracker.get_issue(item.issue.number)
+            if (
+                not issue
+                or issue.state != "open"
+                or issue.pull_request
+                or PROPOSED not in issue.labels
+                or {READY, DISPATCHED, FIXING, OBSERVED}.intersection(issue.labels)
+                or issue.url.lower() != item.issue.url.lower()
+                or (scope and scope[-1] and scope[-1] != issue.author)
+            ):
+                raise ApprovalError("the GitHub issue no longer matches this proposal")
+        await tracker.add_labels(item.issue.number, [READY])
+        await tracker.remove_label(item.issue.number, PROPOSED)
+        await tracker.comment(item.issue.number, f"Approved by {by} via Garage {via}. {_after(item)}")
+        item.state = ItemState.approved
+        self.store.save(item, by, "approve", {"via": via, "session": True} if session else {"via": via})
+        if session and scope:
+            target.grants[scope] = self.store.audit_position()
         emit("factory.approved", "factory", item=item.id, issue=item.issue.number, via=via)
-        if next_step(item) == "dispatch" and target is not None and target.on_approved is not None:
+        if next_step(item) == "dispatch" and target.on_approved is not None:
             target.on_approved()
         return item
 
@@ -195,7 +294,8 @@ def describe(entry: dict[str, object]) -> str:
     where = f" via {via}" if via else ""
     if action in {"approve", "decline"}:
         reason = " (closed as not planned)" if detail.get("state_reason") == "not_planned" else ""
-        return f"{action}d{by}{where}{reason}"
+        scope = " for this session" if detail.get("session") else ""
+        return f"{action}d{by}{where}{scope}{reason}"
     if action == "state_change":
         return f"state {detail.get('from')} -> {detail.get('to')}"
     if action == "submit":
@@ -373,10 +473,10 @@ class IssueWatcher:
         kind = ItemKind.incident if fingerprint else ItemKind.ask
         client, trust = (MONITOR_CLIENT, ClientKind.agent) if fingerprint else (GITHUB_CLIENT, ClientKind.public)
         text = issue.title if fingerprint else f"{issue.title}\n\n{issue.body}".strip()
-        work = SubmitWork(
+        work = _GitHubWork(
             id=fingerprint or f"github-{self.tracker.repo.replace('/', '-')}-{issue.number}",
             kind=kind,
-            text=text[:4000],
+            text=text,
             repo=self.tracker.repo,
             created_at=issue.created_at,
             source=Source(client="github", channel=issue.author),

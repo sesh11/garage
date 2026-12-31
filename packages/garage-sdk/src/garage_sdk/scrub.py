@@ -10,7 +10,7 @@ DROPPED_KEYS = frozenset(
 )
 
 _EMAIL = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.IGNORECASE)
-_PHONE = re.compile(r"(?<!\w)(?=(?:\D*\d){10})\+?[\d(). -]{10,}(?!\w)")
+_PHONE = re.compile(r"(?<!\w)(?=\+?[\d(). -]{10})(?=(?:\D*\d){10})\+?[\d(). -]{10,}(?!\w)")
 _TOKEN_PATTERNS = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b"),
     re.compile(r"\bapk_(?:user_)?[A-Za-z0-9_-]{8,}\b"),
@@ -25,8 +25,8 @@ _USER_PATH = re.compile(r"/(?:Users|home)/[^/\s]+")
 _IPV4 = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 
 
-def scrub_text(value: str) -> str:
-    """Replace common personal data and secrets in a string."""
+def redact_text(value: str) -> str:
+    """Replace personal data and secrets without applying telemetry length limits."""
     text = value.replace(str(Path.home()), "~")
     text = _USER_PATH.sub(
         lambda match: "/Users/<user>" if match.group().startswith("/Users/") else "/home/<user>", text
@@ -34,7 +34,9 @@ def scrub_text(value: str) -> str:
     for pattern in _TOKEN_PATTERNS:
         text = pattern.sub("<secret>", text)
     text = _EMAIL.sub("<email>", text)
-    text = _PHONE.sub("<phone>", text)
+    # Avoid repeatedly scanning long, digit-free requests for ten digits.
+    if sum(ch.isdecimal() for ch in text) >= 10:
+        text = _PHONE.sub("<phone>", text)
 
     def replace_ip(match: re.Match[str]) -> str:
         address = match.group()
@@ -43,7 +45,12 @@ def scrub_text(value: str) -> str:
             return address
         return "<ip>"
 
-    text = _IPV4.sub(replace_ip, text)
+    return _IPV4.sub(replace_ip, text)
+
+
+def scrub_text(value: str) -> str:
+    """Redact and cap a telemetry field, label or short summary."""
+    text = redact_text(value)
     if len(text) > 500:
         return text[:500] + "…"
     return text

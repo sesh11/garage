@@ -1,5 +1,7 @@
 # Garage
 
+[Garage for Mac 1.4](GarageMac/README.md) · [Development and GitHub workflow](CONTRIBUTING.md)
+
 Garage aims to be a control loop between a running app and coding agents: turn problems and requests into useful
 work, get a human's approval, build and test a fix, release it, then check that it really worked. The intended loop is
 **intake → triage → plan → human approve → build → test → release → confirm**, reopening work if the problem returns.
@@ -74,20 +76,41 @@ hidden issue-body markers (`<!-- factory-fingerprint: ... -->`) and the `legacy_
 
 ## Approval: nothing starts until you say yes
 
-Every new piece of work becomes a GitHub issue labeled `garage:proposed` and an inbox item in the state
+By default, each new piece of work becomes a GitHub issue labeled `garage:proposed` and an inbox item in the state
 `awaiting_approval`. No coding agent starts on it until you approve. You can decide in any of three places, and all
 three change the same record (the issue's labels and the item in Garage's local SQLite database):
 
 | Where | Approve | Decline |
 | --- | --- | --- |
 | GitHub (phone) | add the `garage:ready-for-fix` label | close the issue |
-| Dashboard (`garage serve`, Mac) | **Approve** under "Waiting for you" | **Decline** |
-| Terminal | `garage approve <id>` | `garage decline <id>` |
+| Dashboard (`garage serve`, Mac) | **Approve once** or **Approve for this session** under "Waiting for you" | **Decline** |
+| Terminal | `garage approve <id>` or `garage approve --for-session <id>` | `garage decline <id>` |
 
 `<id>` is the inbox item id (`item_...`), the issue number (`42` or `#42`), or the issue URL; add `--project` when
 the same number exists in two projects. Approving from the dashboard or terminal adds `garage:ready-for-fix`,
 removes `garage:proposed`, and comments on the issue; declining comments and closes the issue as "not planned".
 Approving on GitHub is picked up by the watcher on its next poll. Reopening a declined issue asks again.
+
+### Fewer issue prompts
+
+In **Issue approvals**, choose a mode for each project. The change lasts until `garage serve` restarts.
+Set `GARAGE_APPROVAL_MODE` before starting the server to pick a startup default for all projects.
+
+| Mode | New proposals Garage approves |
+| --- | --- |
+| Ask every time (`ask`, default) | Only work covered by a session grant |
+| Auto (`auto`) | Owner submissions, including `garage ask`, plus session grants |
+| Full access (`full-access`) | All proposals, **including public GitHub issues**. Use only with trusted sources. |
+
+**Approve for this session** approves the selected issue and future proposals of the same kind from the same
+client and trust level in this project. GitHub intake also matches the author's login. The terminal command
+contacts the running server on `127.0.0.1` at `GARAGE_PORT` (default 8770). Use **Clear session approvals**,
+change the issue mode, or restart the server to revoke the grants. Closing a browser tab leaves the server running.
+
+Garage checks new proposals every two seconds. Existing waiting items and reopened issues still need individual
+review. Automatic approvals use the same GitHub labels, audit log and dispatch limits as manual approvals.
+Removing `triage` from the manifest still bypasses this gate entirely. These settings leave plan and release
+requirements and [Codex permissions](#codex-permissions) unchanged.
 
 **Decision log.** Garage records every decision in its own database, whichever surface it came from: who, when,
 and where. For a GitHub label or close, "who" is the GitHub login that made the change (read from the issue's
@@ -374,6 +397,16 @@ A project has one repository today. API responses list `repos` so a project span
 
 ## Request bridge
 
+Requests submitted via the CLI, bridge or inbox accept up to **30,000 Unicode code points** including any
+attached context in the text. The HTTP envelope is limited to 376,384 bytes to cover JSON escapes.
+The issue title is a short preview. Garage redacts sensitive patterns throughout the full body,
+quotes the request line by line, and passes the complete redacted issue to dispatch, including on retries.
+Telemetry fields retain their 500-character cap. The inbox keeps the original text locally.
+An oversized rendered issue or dispatch body fails instead of starting a partial task.
+For a linked Garage submission with an intact request marker, a mismatch between the quoted request and
+the redacted inbox text holds dispatch for review. Garage never silently restores private text from the inbox.
+Check `GET /api/health` for `full_request_chars` on the running service before enabling long requests in a client.
+
 Bridge calls require a loopback client address, including status GETs; the optional bearer token also protects them.
 If `GARAGE_BRIDGE_TOKEN` is set, send `Authorization: Bearer <token>`. This is not hosted authentication.
 Submit an ID, request text, timezone-aware `created_at`, and a matching `repository` to `POST /api/requests`.
@@ -433,7 +466,44 @@ Local settings: `GARAGE_DATA_DIR` (default `~/.garage`), `GARAGE_LOCAL_TIMEOUT` 
 arbitrary commands as your user. A worktree isolates git changes, not filesystem access or secrets. Use trusted
 tasks/repositories. Cloud execution and live question relays are deferred.
 
+### Codex permissions
+
+Use **Codex permissions for new runs** on the dashboard for projects with an active Codex dispatcher.
+The selection lasts until the server restarts. Set `GARAGE_CODEX_MODE` for a default across dispatch and
+direct handoffs, or use `--approval-mode` on an individual handoff.
+
+```sh
+garage handoff --agent codex --approval-mode auto --repo-path ~/src/project --no-push "Fix the failing test"
+```
+
+| Mode | What happens inside the run |
+| --- | --- |
+| Never ask (`never`, default) | Keep the existing non-interactive workspace sandbox. Operations requiring escalation are denied. |
+| Read-only (`read-only`) | Allow reads and ask before going beyond the read-only sandbox. |
+| Auto (`auto`) | Edit and run commands in the workspace. Ask when Codex needs more access. |
+| Approve for me (`auto-review`) | Use the workspace sandbox and send eligible requests to Codex's automatic reviewer. |
+| Full access (`full-access`) | **Disable the sandbox and prompts.** Commands can access the host, secrets and network. |
+
+Interactive modes require a Codex CLI with [app-server approvals](https://developers.openai.com/codex/app-server/#approvals).
+Review the command, network destination, file changes or requested permissions in the terminal or dashboard.
+Choose `once`, `session`, `decline` or `cancel` where offered. Codex scopes matching session grants to that
+run. A permissions request can also offer `turn`. A proposed command prefix (`always`) or network rule
+(`allow-host`, `deny-host`) changes Codex policy beyond the run. Review the exact rule before accepting.
+
+For detached runs, `garage handoff-status RUN_ID` shows pending request IDs and choices. Reply with
+`garage handoff-decide RUN_ID REQUEST_ID session` or another listed choice. The run stays in its slot
+and its timeout continues while waiting. Poll again to collect the result. These modes leave Claude Code,
+Devin, read-only planning and Garage's own publication behavior unchanged. Use `--no-push` for local-only work.
+
 ## Running Garage on your Mac
+
+On macOS, `garage serve` optionally loads GitHub and Devin credentials from the login Keychain at startup.
+In Garage for Mac, explicitly select **Use this key for background dispatch** per connector. This applies to
+every project in the service. The service reads the choices from
+`~/Library/Application Support/Garage for Mac/Connectors.json`. It skips custom connectors and keeps
+existing environment defaults for connectors without opt-in. If a selected key cannot be read, that credential
+is unavailable. Grant access and restart the service. Sharing a Devin key selects its saved organization
+and the standard Devin API host. This does not enable dispatch or change approval policies.
 
 Garage serves every project in one always-on process on port `8770`. A **LaunchAgent** is macOS's way to start a
 program in the background when you log in and restart it if it stops. A **uv tool** is a command-line program

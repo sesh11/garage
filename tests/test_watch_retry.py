@@ -255,7 +255,7 @@ async def test_no_pr_fails_and_closed_issue_does_not_retry(tmp_path: Path, close
     assert len(agent.created) == (1 if closed else 2)
 
 
-def test_block_replaced_bounded_and_survives_prompt_cut() -> None:
+def test_block_replaced_bounded_and_preserves_full_prompt() -> None:
     record = DispatchLedger.model_validate(
         {
             "records": [
@@ -273,7 +273,7 @@ def test_block_replaced_bounded_and_survives_prompt_cut() -> None:
     ).records[0]
     block = attempt_block(record, 2)
     assert len(block) < 1500
-    body = replace_attempt_block("original\n" * MAX_BODY_CHARS, block)
+    body = replace_attempt_block("original\n" * 1500 + "final acceptance check", block)
     record.summary = "replacement"
     body = replace_attempt_block(body, attempt_block(record, 2))
     assert body.count(ATTEMPTS_START) == body.count(ATTEMPTS_END) == 1
@@ -282,7 +282,10 @@ def test_block_replaced_bounded_and_survives_prompt_cut() -> None:
     found.body = body
     prompt = build_fix_prompt(found, "o/r", settings_from_env(example_manifest()).manifest)
     assert "replacement" in prompt and ATTEMPTS_END in prompt
-    assert "[... truncated]" in prompt
+    assert body in prompt
+    found.body = "x" * (MAX_BODY_CHARS + 1)
+    with pytest.raises(ValueError, match="refusing partial dispatch"):
+        build_fix_prompt(found, "o/r", settings_from_env(example_manifest()).manifest)
 
 
 @pytest.mark.asyncio

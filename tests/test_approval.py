@@ -419,3 +419,118 @@ async def test_github_last_actor_reads_issue_events() -> None:
         assert await github.last_actor(5, "labeled", READY) == "sesh11"
         assert await github.last_actor(5, "closed") == "closer"
         assert await github.last_actor(5, "reopened") is None
+
+
+async def test_intake_preserves_long_existing_issue(setup) -> None:
+    tracker, store, watcher, _, _ = setup
+    long = issue(40)
+    long.body = "review every line\n" * 2000 + "last acceptance criterion"
+    tracker.issues = [long]
+    await watcher.poll_once()
+    assert store.items()[0].text == long.title + "\n\n" + long.body
+    assert PROPOSED in long.labels
+
+
+async def test_dispatch_holds_a_clipped_historical_request(setup) -> None:
+    tracker, store, _, _, _ = setup
+    text = "a" * 6500 + " final criterion"
+    item, _ = store.submit("cli", ClientKind.owner, SubmitWork(id="test", text=text), REPO)
+    filed = await RequestLogger(tracker, needs_approval=False).file(
+        Request(id=item.id, request=text, created_at=item.created_at, repository=REPO)
+    )
+    assert filed
+    item.issue = IssueLink(number=filed.number, url=filed.url)
+    item.state = ItemState.approved
+    store.save(item, "cli", "file_success")
+    hold = dispatch_hold(store, REPO)
+    assert hold(filed) is None
+    filed.body = filed.body.replace(text, text[:500] + "…")
+    assert "differs from the inbox" in (hold(filed) or "")
+
+
+def fresh_issue(number: int) -> IssueRecord:
+    record: IssueRecord = issue(number)
+    record.created_at = record.updated_at = datetime.now(timezone.utc)
+    return record
+
+
+async def test_session_applies_only_to_new_matching_proposals(setup) -> None:
+    tracker, store, watcher, approvals, _ = setup
+    tracker.issues = [fresh_issue(1), fresh_issue(2)]
+    await watcher.poll_once()
+    await approvals.approve(approvals.find("1"), "owner", session=True)
+    tracker.issues.extend([fresh_issue(3), fresh_issue(4), fresh_issue(5)])
+    tracker.issues[3].author = "someone-else"
+    await watcher.poll_once()
+    on_github(tracker, 5, state="closed")
+    await approvals.apply_policies()
+    assert tracker.issues[2].labels == [READY]
+    assert approvals.find("3").state == ItemState.approved
+    assert store.last_decisions()[approvals.find("3").id]["detail"] == {"via": "session"}
+    assert {n for n in range(1, 6) if PROPOSED in tracker.issues[n - 1].labels} == {2, 4, 5}
+    restarted = Approvals(store, [ApprovalTarget("ambient-home", REPO, tracker)])
+    tracker.issues.append(fresh_issue(6))
+    await watcher.poll_once()
+    await restarted.apply_policies()
+    assert tracker.issues[-1].labels == [PROPOSED]
+    await approvals.set_mode("ambient-home", "ask")
+    tracker.issues.append(fresh_issue(7))
+    await watcher.poll_once()
+    await approvals.apply_policies()
+    assert tracker.issues[-1].labels == [PROPOSED]
+
+
+async def test_auto_full_and_revert(setup) -> None:
+    tracker, store, watcher, approvals, _ = setup
+    await approvals.set_mode("ambient-home", "auto")
+    tracker.issues = [fresh_issue(1)]
+    await watcher.poll_once()
+    work = SubmitWork(id="cli-1", text="owner task", repo=REPO)
+    item, _ = store.submit("cli", ClientKind.owner, work, REPO, "ambient-home")
+    proposal = await tracker.create_issue("request", "", [PROPOSED, REQUEST])
+    item.issue = IssueLink(number=proposal.number, url=proposal.url)
+    item.state = ItemState.awaiting_approval
+    store.save(item, "cli", "file_success")
+    await approvals.apply_policies()
+    assert approvals.find("1").state == ItemState.awaiting_approval
+    assert approvals.find("2").state == ItemState.approved
+    await approvals.set_mode("ambient-home", "full-access")
+    tracker.issues.append(fresh_issue(3))
+    await watcher.poll_once()
+    await approvals.apply_policies()
+    assert approvals.find("3").state == ItemState.approved
+    assert approvals.find("1").state == ItemState.awaiting_approval
+    await approvals.set_mode("ambient-home", "ask")
+    tracker.issues.append(fresh_issue(4))
+    await watcher.poll_once()
+    await approvals.apply_policies()
+    assert approvals.find("4").state == ItemState.awaiting_approval
+
+
+def test_dashboard_session_and_mode_protections(setup) -> None:
+    tracker, store, watcher, approvals, _ = setup
+    tracker.issues = [fresh_issue(1)]
+    asyncio.run(watcher.poll_once())
+    app = create_app(store=store, approvals=approvals)
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as client:
+        url = "/api/approvals/mode?project=ambient-home&mode="
+        assert client.post(url + "auto", json={}, headers={"Origin": "https://other.test"}).status_code == 403
+        assert client.post(url + "invalid", json={}).status_code == 409
+        assert client.post(url + "auto", content="{}").status_code == 415
+        assert client.post(f"/api/items/{approvals.find('1').id}/approve-session", json={}).status_code == 200
+        assert client.get("/api/approvals").json()["policies"][0]["grants"] == [["github", "public", "ask", "sesh11"]]
+        assert client.post(url + "auto", json={}).status_code == 200
+        assert client.get("/api/approvals").json()["policies"] == [
+            {"project": "ambient-home", "mode": "auto", "grants": []}
+        ]
+
+
+async def test_failed_or_stale_session_approval_never_grants(setup) -> None:
+    tracker, _, watcher, approvals, _ = setup
+    tracker.issues = [fresh_issue(1)]
+    await watcher.poll_once()
+    on_github(tracker, 1, state="closed")
+    with pytest.raises(ApprovalError, match="no longer matches"):
+        await approvals.approve(approvals.find("1"), "owner", session=True)
+    assert not approvals.targets[0].grants
+    assert READY not in tracker.issues[0].labels

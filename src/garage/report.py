@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 from datetime import datetime, timezone, timedelta
 from collections.abc import Callable, Sequence
 
-from garage_sdk import DROPPED_KEYS, emit, scrub_text
+from garage_sdk import DROPPED_KEYS, emit, scrub_text, redact_text
 from garage.tracker import Tracker, IssueRecord, extract_attempt_block, replace_attempt_block
 from garage_sdk.events import Event
 from garage.incidents.base import Incident
@@ -341,13 +341,23 @@ class IncidentReporter:
         return f"reopen #{issue.number}: {title}"
 
 
+def quote_request(text: str) -> str:
+    """Quote every line reversibly, including leading and trailing empty lines."""
+    return "\n".join(f"> {line}" if line else ">" for line in text.split("\n"))
+
+
+def render_request_title(text: str) -> str:
+    """Keep the public title short independently of the body."""
+    summary = " ".join(scrub_text(text).split())
+    return f"Request: {summary[:80]}{'…' if len(summary) > 80 else ''}"
+
+
 def render_request_body(
     request: Request, attribution: str = DEFAULT_REQUEST_ATTRIBUTION, *, needs_approval: bool = False
 ) -> str:
     """Render the issue body for a submitted request."""
-    text = scrub_text(request.request).strip()
-    quoted = "\n".join(f"> {line}" if line else ">" for line in text.splitlines()) or "> (empty)"
-    return (
+    quoted = quote_request(redact_text(request.request))
+    body = (
         f"<!-- factory-request: {request.id} -->\n"
         f"Requested on {_utc(request.created_at)}. {attribution}\n\n"
         f"{quoted}\n\n"
@@ -360,6 +370,10 @@ def render_request_body(
             f"the label changes to `{FIXING}` once a Devin session starts on it.\n"
         )
     )
+    # Reserve space for an attempts block, even for many short lines or custom attribution.
+    if len(body.encode("utf-16-le")) // 2 > 63_000:
+        raise ValueError("Rendered request is too large to file with retry context")
+    return body
 
 
 class RequestLogger:
@@ -422,8 +436,7 @@ class RequestLogger:
             logger.warning("Garage daily cap of %d request issues reached", self.max_per_day)
             emit("factory.request_capped", "factory", "warning", request_id=request.id, cap=self.max_per_day)
             return None
-        summary = " ".join(scrub_text(request.request).split())
-        title = f"Request: {summary[:80]}{'…' if len(summary) > 80 else ''}"
+        title = render_request_title(request.request)
         issue = await self.issues.create_issue(
             title,
             render_request_body(request, self.attribution, needs_approval=self.needs_approval),

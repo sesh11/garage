@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from garage_sdk.api import normalize_repo
 from garage_sdk.manifest import Manifest, load_manifest
+from garage.agents._codex import MODES
 from garage.incidents.base import parse_duration
 
 
@@ -39,6 +40,8 @@ class GarageSettings:
     local_timeout_s: float = 3600
     local_max_concurrent: int = 2
     codex_path: str = "codex"
+    codex_mode: str = "never"
+    approval_mode: str = "ask"
     claude_path: str = "claude"
     local_model: str | None = None
     claude_allowed_tools: str = "Read,Edit,Write,Bash,Glob,Grep"
@@ -154,7 +157,15 @@ def settings_for_manifest(manifest: Manifest, manifest_dir: Path, *, project_ove
     poll_interval_s = _duration_env("GARAGE_POLL_INTERVAL", "30s")
     planner_agent, planner_model = _planner(manifest)
 
+    codex_mode = os.getenv("GARAGE_CODEX_MODE") or "never"
+    if codex_mode not in MODES:
+        raise ValueError(f"GARAGE_CODEX_MODE must be one of {', '.join(MODES)}")
+    approval_mode = os.getenv("GARAGE_APPROVAL_MODE") or "ask"
+    if approval_mode not in ("ask", "auto", "full-access"):
+        raise ValueError("GARAGE_APPROVAL_MODE must be ask, auto, or full-access")
     return GarageSettings(
+        approval_mode=approval_mode,
+        codex_mode=codex_mode,
         manifest=manifest,
         manifest_dir=manifest_dir,
         repo=normalize_repo((os.getenv("GARAGE_REPO") if project_overrides else None) or manifest.app.repo),

@@ -97,13 +97,17 @@ class RunLink(BaseModel):
     pr_url: str | None = None
 
 
+# Allows room for Markdown quoting, the issue template and retry context.
+MAX_REQUEST_CHARS = 30_000
+
+
 class SubmitWork(BaseModel):
     """An idempotent work submission."""
 
     model_config = ConfigDict(extra="forbid")
     id: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")
     kind: ItemKind = ItemKind.ask
-    text: str = Field(min_length=1, max_length=4000)
+    text: str = Field(min_length=1, max_length=MAX_REQUEST_CHARS)
     repo: str | None = None
     project: str | None = None
     created_at: AwareDatetime | None = None

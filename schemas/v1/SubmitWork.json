@@ -124,7 +124,7 @@
       "default": null
     },
     "text": {
-      "maxLength": 4000,
+      "maxLength": 30000,
       "minLength": 1,
       "title": "Text",
       "type": "string"
