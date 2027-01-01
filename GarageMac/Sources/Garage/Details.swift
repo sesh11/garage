@@ -156,6 +156,7 @@ struct ReviewSheet: View {
   let review: Review
   @State var checked = false
   @State private var approveSession = false
+  @State private var localOnly = false
   @State var error: String?
   var turn: Turn { review.turn }
   var sending: Bool { review.operation == "send" }
@@ -177,7 +178,7 @@ struct ReviewSheet: View {
         Text(
           turn.codex != nil
             ? "Codex will reuse this thread’s history and worktree, including previous context and edits. The text below is added to that history."
-            : "Codex will start a new conversation in an isolated Git worktree. Changes stay there for review."
+            : "Codex will start a new conversation in an isolated Git worktree. The workflow setting controls draft PR publication."
         )
         let mode = turn.codexMode ?? .ask
         Label(mode.title, systemImage: mode == .fullAccess ? "exclamationmark.triangle.fill" : "lock.shield")
@@ -187,7 +188,7 @@ struct ReviewSheet: View {
       } else if sending && !cloud {
         Text(turn.path + "   ·   " + turn.base).textSelection(.enabled).font(.callout.monospaced())
         Text(
-          "Garage adds worktree instructions and runs the CLI with your account. The provider receives this request and may bill you. The CLI can run commands and edit files. Garage may commit locally. No automatic push or PR."
+          "Garage adds worktree instructions and runs the CLI with your account. The provider receives this request and may bill you. The CLI can run commands and edit files. Garage may commit locally and publish a draft PR."
         )
       } else {
         Text(review.project.repo + (turn.record?.issue.map { "   ·   #\($0)" } ?? "")).font(
@@ -210,6 +211,11 @@ struct ReviewSheet: View {
           Text("Also approve new work of this kind from " + source + " in this project until the Garage service restarts.")
             .font(.callout).foregroundStyle(.secondary)
         }
+      }
+      if sending && !cloud {
+        Toggle("Keep this run local", isOn: $localOnly)
+        Text("Otherwise, Workflow settings apply. Merge and deployment need separate approval.")
+          .font(.caption).foregroundStyle(.secondary)
       }
       HStack {
         Caption(sending ? "Request and selected context" : "Garage inbox")
@@ -240,7 +246,7 @@ struct ReviewSheet: View {
         #if GARAGE_DEV
         Text("Offline preview · Sending disabled").foregroundStyle(.secondary)
         #else
-        Button(turn.codexMode == .fullAccess ? title + " with full access" : title) { store.submit(review, approveSession: approveSession) }.buttonStyle(Primary())
+        Button(turn.codexMode == .fullAccess ? title + " with full access" : title) { store.submit(review, approveSession: approveSession, localOnly: localOnly) }.buttonStyle(Primary())
           .disabled(
             !checked || error != nil || store.busy || store.syncing || store.saveError != nil)
         #endif

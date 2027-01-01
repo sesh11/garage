@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict
 from garage_sdk import scrub_text
 from garage.github import GitHubIssues
 from garage.agents.base import SessionState, SessionStatus, CreatedSession
+from garage.github_flow import Workflow
 from garage.agents._codex import MODES, Message
 
 
@@ -158,6 +159,7 @@ class LocalAgent:
         grace_s: float = 2,
         github: GitHubIssues | None = None,
         no_push: bool = False,
+        native_workflow: bool = False,
     ) -> None:
         """Configure execution; credentials remain in the CLI's environment."""
         if timeout_s <= 0 or max_concurrent < 1 or grace_s <= 0:
@@ -178,6 +180,7 @@ class LocalAgent:
         self.grace_s = grace_s
         self.github = github
         self.no_push = no_push
+        self.native_workflow = native_workflow
 
     def _directory(self, session_id: str) -> Path:
         if not session_id or Path(session_id).name != session_id or session_id in (".", ".."):
@@ -197,6 +200,7 @@ class LocalAgent:
         """Create a branch/worktree, persist inputs, and detach a supervisor."""
         if not self.no_push and self.github is None:
             raise ValueError("publishing requires a GitHub repository and token; use --no-push for local work")
+        target = Workflow(self.repo_path).fetch() if self.native_workflow else None
         with _lock(self.data_dir / "local.lock"):
             active = 0
             for metadata in (self.data_dir / "runs").glob("*/run.json"):
@@ -211,12 +215,24 @@ class LocalAgent:
             directory.mkdir(parents=True)
             worktree.parent.mkdir(parents=True, exist_ok=True)
             branch = f"garage/{run_id}"
-            _git(self.repo_path, "worktree", "add", "-b", branch, str(worktree), self.base_branch)
+            _git(
+                self.repo_path,
+                "worktree",
+                "add",
+                "-b",
+                branch,
+                str(worktree),
+                target[1] if target else self.base_branch,
+            )
+            if target:
+                Workflow(worktree).enroll(*target)
             instruction = (
                 f"\n\nWork only in {worktree} on the existing branch {branch}. "
                 "Do not create branches/worktrees, push, or open a PR. Garage handles commits and publication. "
                 "Return the requested structured result with pr_url null."
             )
+            if target:
+                instruction += " Run relevant tests before reporting passed. Garage will open a draft PR after successful checks. Never merge or deploy."
             (directory / "prompt.txt").write_text(prompt + instruction)
             schema = dict(structured_output_schema)
             schema["additionalProperties"] = False
@@ -274,6 +290,7 @@ class LocalAgent:
                 "timeout_s": self.timeout_s,
                 "grace_s": self.grace_s,
                 "no_push": self.no_push,
+                "native_workflow": bool(target),
                 "base_branch": self.base_branch,
                 "review_head": _git(worktree, "rev-parse", "HEAD"),
                 "github_repo": self.github.repo if self.github else None,
@@ -417,6 +434,10 @@ class LocalAgent:
         if _git(worktree, "diff", "--cached", "--name-only"):
             _git(worktree, "commit", "-m", str(config["title"]))
         result.pr_url = None
+        if config.get("native_workflow") and result.test_result == "passed":
+            url = Workflow(worktree).publish()
+            result.pr_url = url if url.startswith("https://") else None
+            return
         if config["no_push"]:
             return
         if self.github is None or not self.github.token:

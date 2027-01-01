@@ -257,6 +257,13 @@ struct Review: Identifiable {
           refreshed = nil
         }
       }
+      if let turn = project.thread.turns.last, let url = turn.reviewURL,
+        !["merged","closed"].contains(turn.checkStatus ?? "") {
+        var query = Query("workflowChecks", p, turn)
+        query.resource = url
+        let result = await Bridge.call(query)
+        update(p.id, p.thread.id, turn.id) { $0.checkStatus = result.summary ?? "Check unavailable" }
+      }
       for workspace in library.projects {
         for t in workspace.threads {
           for turn in t.turns where turn.run != nil && turn.state == "working" {
@@ -266,6 +273,7 @@ struct Review: Identifiable {
               if let state = result.state {
                 work.state = state
                 work.summary = result.summary
+                work.reviewURL = result.reviewURL
                 work.tests = result.tests
                 work.risk = result.risk
               }
@@ -290,7 +298,7 @@ struct Review: Identifiable {
   }
 
   @Published var sessions = [UUID: CodexSession]()
-  private func beginCodex(_ p: Project, _ turn: Turn) {
+  private func beginCodex(_ p: Project, _ turn: Turn, localOnly: Bool) {
     let session = CodexSession(project: p.id, turn: turn)
     let chat = p.thread.id
     sessions[turn.id] = session
@@ -314,7 +322,20 @@ struct Review: Identifiable {
         // Keep decision and activity history. Raw command output stays in memory.
         $0.codexEvents = session.events.map { $0.hasPrefix("$ ") ? "Shell command" : $0 }
       }
-      self.sessions[turn.id] = nil
+      if state == "finished" && session.managed {
+        self.update(p.id, chat, turn.id) { $0.state = "working" }
+        Task {
+          let result = await Bridge.call(Query("workflowFinish", p, turn))
+          self.update(p.id, chat, turn.id) {
+            $0.state = "finished"
+            $0.reviewURL = result.reviewURL
+            $0.warning = result.error ?? result.warning ?? warning
+          }
+          self.sessions[turn.id] = nil
+        }
+      } else {
+        self.sessions[turn.id] = nil
+      }
     }
     Task {
       #if UI_CHECK
@@ -322,7 +343,9 @@ struct Review: Identifiable {
           worktree: CommandLine.arguments[1],
           executable: FileManager.default.currentDirectoryPath + "/Tests/fake-codex")
       #else
-        let workspace = await Bridge.call(Query("codexWorkspace", p, turn))
+        var query = Query("codexWorkspace", p, turn)
+        query.workflow = !localOnly && turn.codexMode != .readOnly
+        let workspace = await Bridge.call(query)
       #endif
       guard !session.closed else { return }
       if let path = workspace.worktree { update(p.id, chat, turn.id) { $0.worktree = path } }
@@ -330,7 +353,7 @@ struct Review: Identifiable {
     }
   }
 
-  func submit(_ review: Review, approveSession: Bool = false) {
+  func submit(_ review: Review, approveSession: Bool = false, localOnly: Bool = false) {
     guard !busy, !syncing, saveError == nil, review.project.id == project.id,
       review.project.thread.id == project.thread.id
     else { return }
@@ -362,12 +385,13 @@ struct Review: Identifiable {
     }
     self.review = nil
     if op == "send", turn.interactive == true {
-      beginCodex(p, turn)
+      beginCodex(p, turn, localOnly: localOnly)
       return
     }
     busy = true
     Task {
       var query = Query(op, p, turn)
+      if op == "send" && turn.agent == .claude { query.workflow = !localOnly }
       if op == "approve", approveSession { query.approveSession = true }
       let receipt = await run(query)
       if op == "send" {

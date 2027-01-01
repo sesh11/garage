@@ -18,7 +18,9 @@ typealias RPC = [String: Any]
   private let project: UUID
   private let workspace: String
   private let payload: String
-  private let instructions: String
+  private var instructions: String
+  private let reviewFile: String
+  private(set) var managed = false
   private let previous: CodexReference?
   private var cwd = ""
   private var model: String?
@@ -43,6 +45,7 @@ typealias RPC = [String: Any]
       turn.codex?.workspace
       ?? turn.id.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     payload = turn.payload
+    reviewFile = ".garage-review-" + turn.id.uuidString.replacingOccurrences(of: "-", with: "").lowercased() + ".json"
     let root = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
     instructions = Self.projectInstructions(path: turn.path, root: root)
   }
@@ -66,6 +69,20 @@ typealias RPC = [String: Any]
     guard let path = prepared.executable, let tree = prepared.worktree else {
       finish("failed", prepared.error ?? "Garage could not prepare Codex.")
       return
+    }
+    managed = prepared.managed == true
+    if managed {
+      instructions = """
+        Garage manages this GitHub worktree. Work only in the supplied directory on the current branch.
+        Run the relevant checks and review the diff. Do not run the global workflow CLI, stage, push,
+        open a PR, merge, promote or deploy. Garage handles publication after this turn.
+        For successful implementation tasks only, write \(reviewFile) at the worktree root as your final edit,
+        with JSON {"title":"short public commit subject","files":["relative/path"],"tests":"passed"}.
+        List only your own changed files, including deletions. Never include secrets, chat data or build output.
+        Skip this file if tests fail, the request is read-only or the user wants local changes only.
+        For GarageMac previews that need a clean checkout, you may commit your own tested files before running
+        GarageMac/release.py preview. In that case use an empty files array for already committed work.
+        """
     }
     cwd = tree
     model = prepared.model

@@ -22,6 +22,7 @@ struct Connections: View {
         }.padding(.bottom, 17).padding(.leading, 6)
         entry("workspace", "Workspace", "slider.horizontal.3")
         entry("runtime", "Execution", "terminal")
+        entry("workflow", "GitHub workflow", "arrow.triangle.branch")
         Divider().padding(.vertical, 7)
         Caption("Connectors").padding(.leading, 10)
         ScrollView {
@@ -52,6 +53,7 @@ struct Connections: View {
             switch store.settingsPage {
             case "workspace": WorkspaceSettings()
             case "runtime": ExecutionSettings()
+            case "workflow": GitHubWorkflowSettings().id(store.project.id)
             default:
               ConnectorSettings(initial: store.catalog.entry(store.settingsPage) ?? .custom())
                 .id(store.settingsPage)
@@ -63,6 +65,7 @@ struct Connections: View {
       .onDisappear { if store.settingsPage == "new" { store.settingsPage = "workspace" } }
   }
   var pageTitle: String {
+    if store.settingsPage == "workflow" { return "GitHub workflow" }
     if store.settingsPage == "workspace" { return "Workspace" }
     if store.settingsPage == "runtime" { return "Execution" }
     return store.catalog.entry(store.settingsPage)?.name ?? "Add connector"
@@ -435,5 +438,85 @@ struct ImportPreview: View {
     store.project = project
     guard store.saveError == nil else { return }
     completion(attach ? "Saved and attached to this draft." : "Saved to project memory.")
+  }
+}
+
+struct GitHubWorkflowSettings: View {
+  @EnvironmentObject var store: Store
+  @State private var settings: WorkflowSettings?
+  @State private var health = [UUID: String]()
+  @State private var issue: String?
+  @State private var saving = false
+
+  private func load(_ scope: String? = nil, _ mode: String? = nil) async {
+    guard !saving else { return }
+    saving = true
+    defer { saving = false }
+    #if GARAGE_DEV || UI_CHECK
+    var sample = settings ?? WorkflowSettings(owner: "sample", mode: "draft", repo: "sample/demo", override: "inherit")
+    if scope == "global" { sample.mode = mode ?? "local" }
+    if scope == "repo" { sample.override = mode ?? "inherit" }
+    settings = sample
+    #else
+    var query = Query("workflowSettings", store.project)
+    query.scope = scope
+    query.workflowMode = mode
+    query.workflowRepo = settings?.repo
+    let result = await Bridge.call(query)
+    issue = result.error
+    if let value = result.workflowSettings { settings = value }
+    for project in store.library.projects where !project.path.isEmpty {
+      if Task.isCancelled { break }
+      let row = await Bridge.call(Query("workflowHealth", project))
+      health[project.id] = row.summary ?? row.error
+    }
+    #endif
+  }
+
+  func selector(_ label: String, _ scope: String, _ mode: String) -> some View {
+    Picker(label, selection: Binding(get: { mode }, set: { value in Task { await load(scope, value) } })) {
+      if scope == "repo" { Text("Use global default").tag("inherit") }
+      Text("Automatic draft PR").tag("draft")
+      Text("Keep local").tag("local")
+    }.disabled(saving)
+  }
+
+  var body: some View {
+    Group {
+      #if GARAGE_DEV || UI_CHECK
+      Text("Offline preview · Example settings only").foregroundStyle(.secondary)
+      #endif
+      if let settings {
+        Caption("Shared with Codex")
+        SettingsBox {
+          selector("All repositories owned by " + (settings.owner.isEmpty ? "your GitHub account" : settings.owner), "global", settings.mode)
+          Text("Fetch the default branch, isolate changes, test, commit and open a draft pull request. Public repositories expose the changes.").font(.callout)
+          if settings.repo.isEmpty {
+            Text("No GitHub origin for this project. Changes stay local.").foregroundStyle(.secondary)
+          } else {
+            selector(settings.repo, "repo", settings.override)
+          }
+          Label("Merge and deployment each require your approval.", systemImage: "lock.shield")
+          Text("Applies to new local Codex and Claude Code tasks. External dispatch uses its own service settings.").font(.caption)
+        }
+        HStack {
+          Caption("Repository health")
+          Spacer()
+          Button("Refresh") { Task { await load() } }.disabled(saving)
+        }
+        SettingsBox {
+          ForEach(store.library.projects) { project in
+            VStack(alignment: .leading, spacing: 3) {
+              Text(project.displayName).fontWeight(.medium)
+              Text(health[project.id] ?? (project.path.isEmpty ? "No folder" : "—")).font(.caption)
+                .foregroundStyle(.secondary).textSelection(.enabled)
+            }
+          }
+          Text("Ahead and behind counts use the last fetched refs.").font(.caption).foregroundStyle(.secondary)
+        }
+      }
+      if saving { ProgressView() }
+      if let issue { Text(issue).foregroundStyle(.orange) }
+    }.task { await load() }
   }
 }

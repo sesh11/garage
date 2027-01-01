@@ -65,7 +65,7 @@ def exchange(new, target):
 def preview():
     revision = git("rev-parse", "HEAD")
     clean(HERE, revision)
-    subprocess.run(["git", "merge-base", "--is-ancestor", "develop-1.4", revision], check=True)
+    subprocess.run(["git", "merge-base", "--is-ancestor", "origin/main", revision], cwd=HERE, check=True)
     # Close the previous offline preview only. Production hosts the requesting chat.
     if subprocess.run(["pgrep", "-x", "GarageDev"], stdout=subprocess.DEVNULL).returncode == 0:
         subprocess.run(["osascript", "-e", 'tell application id "com.sesh11.GarageMac.dev" to quit'], check=True)
@@ -85,6 +85,16 @@ def preview():
     print(f"Garage Dev opened from {HERE} at {revision}")
 
 
+def verify_merged(revision):
+    subprocess.run(
+        ["git", "fetch", "--no-tags", "origin", "refs/heads/main:refs/remotes/origin/main"], cwd=HERE, check=True
+    )
+    require(
+        git("rev-parse", revision + "^{tree}") == git("rev-parse", "origin/main^{tree}"),
+        "The preview differs from GitHub main. Merge separately after approval, then preview the merged code.",
+    )
+
+
 def promote():
     require(RECORD.exists(), "No recorded preview. Run ./release.py preview in the feature worktree.")
     selected = json.loads(RECORD.read_text())
@@ -92,16 +102,7 @@ def promote():
     dev = tree / "build/Garage Dev.app"
     clean(tree, revision)
     version = check_bundle(dev, revision, True)
-    base = git("rev-parse", "develop-1.4")
-    main = git("rev-parse", "main")
-    require(git("branch", "--show-current", cwd=ROOT) == "develop-1.4", "Restore the development checkout first.")
-    clean(ROOT, base)
-    require(
-        "branch refs/heads/main" not in git("worktree", "list", "--porcelain").splitlines(),
-        "Main is checked out elsewhere. Leave that checkout intact and inspect it.",
-    )
-    for previous in (base, main):
-        subprocess.run(["git", "merge-base", "--is-ancestor", previous, revision], cwd=ROOT, check=True)
+    verify_merged(revision)
     for script in ("./test.sh", "./test-window.sh"):
         subprocess.run([script], cwd=tree, check=True)
     app = Path(output("./build.sh", "production", cwd=tree))
@@ -110,32 +111,30 @@ def promote():
         rel = Path("Contents/Resources") / resource
         subprocess.run(["diff", "-qr", dev / rel, app / rel], check=True)
     clean(tree, revision)
-    clean(ROOT, base)
-    target = BUILD / "Garage.app"
-    backup = Path(tempfile.mkdtemp(prefix="release-", dir=BUILD))
+    verify_merged(revision)
+    target = Path(os.getenv("GARAGE_INSTALL_DIR", BUILD)).expanduser().resolve() / "Garage.app"
+    require(target.parent.is_dir() and not target.is_symlink(), "Choose an existing installation directory.")
+    if target.exists():
+        info = plistlib.loads((target / "Contents/Info.plist").read_bytes())
+        require(info["CFBundleIdentifier"] == "com.sesh11.GarageMac", "Unexpected installation target.")
+    backup = Path(tempfile.mkdtemp(prefix="release-", dir=target.parent))
     previous = backup / "Garage.previous"
     incoming = backup / "Garage.next"
     subprocess.run(["ditto", app, incoming], check=True)
     check_bundle(incoming, revision, False)
-    subprocess.run(["git", "merge", "--ff-only", revision], cwd=ROOT, check=True)
-    require(git("rev-parse", "HEAD", cwd=ROOT) == revision, "Development branch moved.")
-    subprocess.run(
-        ["git", "update-ref", "-m", "Promote Garage Dev", "refs/heads/main", revision, main], cwd=ROOT, check=True
-    )
     exchange(incoming, target)
     if incoming.exists():
         incoming.rename(previous)
         print(f"Previous app saved at {previous}")
     check_bundle(target, revision, False)
-    (BUILD / "restart-revision").write_text(revision)
+    (target.parent / "restart-revision").write_text(revision)
     print(f"Installed Garage {version} at {target} ({revision}). Garage 1.4 restarts after active turns finish.")
 
 
 if __name__ == "__main__":
     require(sys.argv[1:] in (["preview"], ["promote"]), "Usage: ./release.py preview|promote")
     COMMON = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir"))
-    ROOT = COMMON.parent / git("rev-parse", "--show-prefix")
-    BUILD = ROOT / "build"
+    BUILD = COMMON.parent / "build" / "GarageMac"
     BUILD.mkdir(exist_ok=True)
     RECORD = BUILD / "preview.json"
     with (BUILD / "release.lock").open("a") as lock:
