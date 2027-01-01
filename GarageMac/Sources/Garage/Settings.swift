@@ -457,6 +457,7 @@ struct GitHubWorkflowSettings: View {
     if scope == "global" { sample.mode = mode ?? "local" }
     if scope == "repo" { sample.override = mode ?? "inherit" }
     settings = sample
+    for project in store.library.projects { health[project.id] = "Offline sample · No GitHub requests" }
     #else
     var query = Query("workflowSettings", store.project)
     query.scope = scope
@@ -482,7 +483,7 @@ struct GitHubWorkflowSettings: View {
   }
 
   var body: some View {
-    Group {
+    VStack(alignment: .leading, spacing: 16) {
       #if GARAGE_DEV || UI_CHECK
       Text("Offline preview · Example settings only").foregroundStyle(.secondary)
       #endif

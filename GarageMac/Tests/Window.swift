@@ -134,7 +134,7 @@ import SwiftUI
     let content = NSHostingView(rootView: Connections().environmentObject(store))
     sheet.contentView = content
     sheet.orderFront(nil)
-    for page in ["workspace", "runtime", "github", "devin", "new"] {
+    for page in ["workspace", "runtime", "workflow", "github", "devin", "new"] {
       store.settingsPage = page
       capture(page, content)
     }

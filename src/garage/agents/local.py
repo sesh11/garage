@@ -21,7 +21,7 @@ from pydantic import BaseModel, ConfigDict
 from garage_sdk import scrub_text
 from garage.github import GitHubIssues
 from garage.agents.base import SessionState, SessionStatus, CreatedSession
-from garage.github_flow import Workflow
+from garage.github_flow import Workflow, read_settings
 from garage.agents._codex import MODES, Message
 
 
@@ -232,7 +232,7 @@ class LocalAgent:
                 "Return the requested structured result with pr_url null."
             )
             if target:
-                instruction += " Run relevant tests before reporting passed. Garage will open a draft PR after successful checks. Never merge or deploy."
+                instruction += " Run tests and check CI and hosting configuration. Report skipped for local-only requests or if branch publication would deploy or merge automatically. Garage opens a draft PR only after passed checks. Never merge or deploy."
             (directory / "prompt.txt").write_text(prompt + instruction)
             schema = dict(structured_output_schema)
             schema["additionalProperties"] = False
@@ -432,7 +432,12 @@ class LocalAgent:
             if name and _publishable(name):
                 _git(worktree, "add", "--", name)
         if _git(worktree, "diff", "--cached", "--name-only"):
-            _git(worktree, "commit", "-m", str(config["title"]))
+            if config.get("native_workflow"):
+                email = read_settings().get("email")
+                identity = ["-c", "user.email=" + email] if email else []
+                _git(worktree, *identity, "commit", "-m", str(config["title"]))
+            else:
+                _git(worktree, "commit", "-m", str(config["title"]))
         result.pr_url = None
         if config.get("native_workflow") and result.test_result == "passed":
             url = Workflow(worktree).publish()

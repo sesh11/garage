@@ -76,6 +76,8 @@ typealias RPC = [String: Any]
         Garage manages this GitHub worktree. Work only in the supplied directory on the current branch.
         Run the relevant checks and review the diff. Do not run the global workflow CLI, stage, push,
         open a PR, merge, promote or deploy. Garage handles publication after this turn.
+        Check hosting and CI configuration before publication. If a branch push or PR would trigger a production
+        deployment or automatic merge, keep the changes local and report the trigger.
         For successful implementation tasks only, write \(reviewFile) at the worktree root as your final edit,
         with JSON {"title":"short public commit subject","files":["relative/path"],"tests":"passed"}.
         List only your own changed files, including deletions. Never include secrets, chat data or build output.

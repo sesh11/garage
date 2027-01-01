@@ -8,4 +8,5 @@ dir=$(mktemp -d "$PWD/build/ui.XXXXX")
 build/WindowTest "$dir"
 build/WindowTest "$dir"
 test -s "$dir/reopen.png"
+test -s "$dir/workflow.png"
 echo "$dir"
