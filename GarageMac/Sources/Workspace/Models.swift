@@ -71,6 +71,7 @@ struct Turn: Identifiable, Codable {
   var codex: CodexReference?
   var interactive: Bool?
   var codexEvents: [String]?
+  var reviewURL, checkStatus: String?
   var codexMode: CodexMode?
   var live: Bool {
     interactive == true && ["working", "sending", "approval", "stopping"].contains(state)

@@ -1,6 +1,6 @@
 # Garage for Mac
 
-Use [Garage 1.4](build/Garage.app) for everyday work. In **Garage for Mac**, request a Dev preview, test it, then say **Promote Garage Dev to production**. See [the release workflow](DEVELOPMENT.md).
+Use the production Garage app for everyday work. In **Garage for Mac**, request a Dev preview, test it, then say **Promote Garage Dev to production**. See [the release workflow](DEVELOPMENT.md).
 
 ## Codex permissions in 1.4
 
@@ -34,7 +34,7 @@ Sign in once through the installed Codex CLI. Choose a project with a Git checko
 - You can switch chats while Codex works. **Review Codex approval** returns to a waiting chat. Read the command, location and reason. **Approve once** applies to that request only. **Decline** lets Codex choose another approach. Trusted commands and sandboxed writes can run without a prompt. Approval can allow execution outside the sandbox. Unsupported requests are rejected.
 - Use **Interrupt** to stop the active turn. Wait for **Interrupted**. If the connection fails, inspect the worktree before continuing. Partial edits remain. Keep Garage open during execution. After an unexpected quit, Garage marks the turn disconnected and never resubmits it automatically.
 - Reopen the same chat, type a follow-up, leave **Resume Codex conversation** on and confirm **Resume Codex**. This reuses the saved native thread and uncommitted worktree across app launches. Prior context remains available to Codex even if you uncheck a note. Turn off Resume or start a new chat for a clean thread and new worktree. Garage checks repository and branch identity before reuse. Sessions created in other products or by earlier CLI-only builds are not imported.
-- By default the app requests workspace-write sandboxing, restricted network access and user review of untrusted commands. It stops before the turn if the server does not confirm the expected configuration. No automatic commit, push or PR is performed. The live client runs separately from Garage’s detached Python supervisor and its timeout and concurrency limits.
+- By default the app requests workspace-write sandboxing, restricted network access and user review of untrusted commands. It stops before the turn if the server does not confirm the expected configuration. See Settings → GitHub workflow for automatic draft pull requests. The live client runs separately from Garage’s detached Python supervisor and its timeout and concurrency limits.
 
 ## Connections
 

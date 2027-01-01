@@ -131,6 +131,11 @@ struct Entry: View {
           Spacer()
           Badge(turn: turn)
         }
+        if let link = turn.reviewURL, let url = URL(string: link), url.scheme == "https", url.host == "github.com" {
+          Link(destination: url) {
+            Label("Pull request · " + (turn.checkStatus ?? "Checking CI"), systemImage: "arrow.up.right.square")
+          }
+        }
         if let warning = turn.warning {
           Text(warning).foregroundStyle(.orange).textSelection(.enabled)
         }

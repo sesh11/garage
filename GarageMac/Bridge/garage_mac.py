@@ -23,7 +23,7 @@ if engine.is_dir():
 import httpx
 from dotenv import load_dotenv
 
-from garage import cli
+from garage import cli, github_flow
 from garage_sdk import scrub_text, redact_text
 from garage.github import GitHubIssues
 from garage.report import DEFAULT_REQUEST_ATTRIBUTION, quote_request, render_request_body, render_request_title
@@ -338,6 +338,10 @@ def live_workspace(q):
     require(re.fullmatch("[0-9a-f]{32}", key), "Invalid Codex workspace identifier.")
     tree = agent.data_dir / "worktrees" / key
     branch = "garage/" + key
+    source = github_flow.Workflow(Path(q["path"]))
+    target = None
+    if not previous and q.get("workflow") is True and source.mode() == "draft":
+        target = source.fetch()
     if not previous:
         tree.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -351,7 +355,7 @@ def live_workspace(q):
                     "-b",
                     branch,
                     str(tree),
-                    "refs/heads/" + q["base"],
+                    target[1] if target else "refs/heads/" + q["base"],
                 ],
                 check=True,
                 capture_output=True,
@@ -369,7 +373,16 @@ def live_workspace(q):
         and git(tree, "branch", "--show-current") == branch,
         "The previous Codex worktree or branch is unavailable. Inspect it or start a fresh session.",
     )
-    return dict(worktree=str(tree), executable=executable("codex"), model=agent.model)
+    flow = github_flow.Workflow(tree)
+    if target:
+        flow.enroll(*target)
+    managed = bool(q.get("workflow") and flow.record.exists() and flow.mode() == "draft" and flow.repo == source.repo)
+    if managed:
+        flow.context()
+        require(
+            not flow.git("status", "--porcelain"), "Pending edits in this worktree. Review them or start a new chat."
+        )
+    return dict(worktree=str(tree), executable=executable("codex"), model=agent.model, managed=managed)
 
 
 async def local(q):
@@ -382,6 +395,8 @@ async def local(q):
     # Never let Garage service credentials reach the CLI, its worker, or git.
     # A leading dash could be interpreted as a CLI option instead of prompt text.
     prompt_text = ("Request\n" if text.startswith("-") else "") + text
+    if q.get("workflow") is True and github_flow.Workflow(Path(q["path"])).mode() == "draft":
+        agent.native_workflow = True
     created = await agent.create_session(
         prompt_text,
         title="Garage work " + q["id"][:8],
@@ -417,6 +432,7 @@ async def poll(q):
         summary=result.get("summary"),
         tests=result.get("test_result"),
         risk=result.get("risk"),
+        reviewURL=result.get("pr_url"),
     )
 
 
@@ -508,6 +524,67 @@ async def fetch_context(q):
 
 async def handle(q):
     op = q["op"]
+    if op == "workflowSettings":
+        cfg = github_flow.read_settings()
+        repo = ""
+        if q.get("path"):
+            try:
+                repo = github_flow.Workflow(Path(q["path"])).repo
+            except github_flow.FlowError:
+                pass
+        if q.get("scope"):
+            mode = q["workflowMode"]
+            require(mode in ("draft", "local", "inherit"), "Invalid mode.")
+            if q["scope"] == "global":
+                require(mode != "inherit", "Choose a default.")
+                if not cfg["owner"]:
+                    cfg["owner"] = github_flow.run(Path.home(), "gh", "api", "user", "--jq", ".login")
+                cfg["mode"] = mode
+            else:
+                require(repo and repo == q["workflowRepo"], "Project remote changed.")
+                if mode == "inherit":
+                    cfg["projects"].pop(repo, None)
+                else:
+                    cfg["projects"][repo] = mode
+            github_flow.save(github_flow.config_path(), cfg)
+        return dict(
+            workflowSettings=dict(
+                owner=cfg["owner"], mode=cfg["mode"], repo=repo, override=cfg["projects"].get(repo, "inherit")
+            )
+        )
+    if op == "workflowHealth":
+        flow = github_flow.Workflow(Path(q["path"]))
+        row = flow.health()
+        return dict(
+            summary=f"{flow.repo or 'No GitHub origin'} · {row['branch']} · "
+            + ("Local edits" if row["dirty"] else "Clean")
+            + (f" · {row['ahead']} ahead, {row['behind']} behind" if row["upstream"] else " · No tracking branch")
+            + (" · Draft PR" if flow.mode() == "draft" else " · Local only")
+        )
+    if op == "workflowChecks":
+        return dict(summary=github_flow.Workflow(Path(q["path"])).checks(q["resource"]))
+    if op == "workflowFinish":
+        key = q.get("workspaceID") or q["id"].replace("-", "").lower()
+        require(re.fullmatch("[a-f0-9]{32}", key), "Invalid workspace.")
+        tree = runner(q).data_dir / "worktrees" / key
+        flow = github_flow.Workflow(tree)
+        source = github_flow.Workflow(Path(q["path"]))
+        require(
+            not tree.is_symlink()
+            and flow.root == tree
+            and flow.repo == source.repo
+            and flow.git("branch", "--show-current") == "garage/" + key
+            and flow.git("rev-parse", "--path-format=absolute", "--git-common-dir")
+            == source.git("rev-parse", "--path-format=absolute", "--git-common-dir"),
+            "Workspace changed.",
+        )
+        require(flow.mode() == "draft", "Publication disabled.")
+        url = flow.finish(q["id"].replace("-", "").lower())
+        return (
+            dict(reviewURL=url)
+            if url.startswith("https://")
+            else dict(warning=url if url.startswith("Local") else None)
+        )
     if op == "readConnector":
         return await fetch_context(q)
     if op == "folder":
@@ -614,7 +691,7 @@ def main():
 if __name__ == "__main__":
     try:
         response = main()
-    except Refused as e:
+    except (Refused, github_flow.FlowError) as e:
         response = {"error": str(e)}
     except LocalCapacityError:
         response = {"error": "All local execution slots are busy."}

@@ -9,7 +9,13 @@ struct IssuePolicy: Decodable {
   let mode: String
   let grants: [[String]]
 }
+struct WorkflowSettings: Decodable {
+  var owner, mode, repo, override: String
+}
 struct Response: Decodable {
+  var workflowSettings: WorkflowSettings?
+  var managed: Bool?
+  var reviewURL: String?
   var issuePolicy: IssuePolicy?
   var error, warning, base, run, state, item, worktree, summary, tests, risk: String?
   var projects: [Configuration]?
@@ -29,6 +35,8 @@ struct Query: Encodable {
   var resource, workspaceID: String?
   var issueMode: String?
   var approveSession: Bool?
+  var workflow: Bool?
+  var scope, workflowMode, workflowRepo: String?
   init(_ op: String, _ p: Project? = nil, _ turn: Turn? = nil) {
     self.op = op
     if let p {
@@ -98,7 +106,7 @@ struct Bridge {
         let bytes = try JSONEncoder().encode(q)
         try task.run()
         let timer = DispatchWorkItem { if task.isRunning { task.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 60, execute: timer)
+        DispatchQueue.global().asyncAfter(deadline: .now() + (q.op.hasPrefix("workflow") || q.workflow == true ? 240 : 60), execute: timer)
         defer { timer.cancel() }
         try input.fileHandleForWriting.write(contentsOf: bytes)
         try input.fileHandleForWriting.close()

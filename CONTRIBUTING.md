@@ -11,3 +11,5 @@
 Run `uv sync --locked`, `uv run ruff check .`, `uv run ruff format --check .`, `uv run mypy` and `uv run pytest -q` from the repository root. On a Mac, also run `./GarageMac/test.sh` and both build variants. Use `./GarageMac/test-window.sh` in a graphical session. Tests use fake agents. Do not activate the live service.
 
 For other repositories, reuse the five steps and the [pull request template](.github/pull_request_template.md), replacing the checks with project-specific ones. A repository owner can enforce the workflow with a default-branch ruleset requiring pull requests and passing CI, blocking force pushes and branch deletion. Confirm check names before making them required.
+
+See [Shared GitHub workflow](docs/github-workflow.md) for personal defaults, project overrides and Garage integration.

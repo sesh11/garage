@@ -135,6 +135,62 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             await bridge.handle(dict(q, workspaceID="f" * 32))
         self.assertFalse((self.repo / "pending").exists())
 
+    async def test_shared_workflow(self):
+        def git(*args):
+            return subprocess.check_output(["git", "-C", self.repo, *args], text=True).strip()
+
+        git("init", "-b", "main")
+        git("config", "user.name", "Test")
+        git("config", "user.email", "test@example.invalid")
+        git("commit", "--allow-empty", "-m", "base")
+        sha = git("rev-parse", "HEAD")
+        git("remote", "add", "origin", "git@github.com:example/project.git")
+        flow = bridge.github_flow
+        flow.save(flow.config_path(), {"owner": "example", "mode": "draft", "projects": {}})
+        settings = dict(
+            op="workflowSettings",
+            path=str(self.repo),
+            scope="repo",
+            workflowRepo="example/project",
+            workflowMode="local",
+        )
+        self.assertEqual((await bridge.handle(settings))["workflowSettings"]["override"], "local")
+        self.assertEqual(flow.Workflow(self.repo).mode(), "local")
+        settings["workflowMode"] = "inherit"
+        await bridge.handle(settings)
+        self.assertEqual(flow.Workflow(self.repo).mode(), "draft")
+        os.environ["GARAGE_CODEX_PATH"] = str(Path(__file__).parent / "fake-codex")
+        q = dict(
+            op="codexWorkspace",
+            path=str(self.repo),
+            repo="",
+            agent="codex",
+            text="Feature",
+            base="main",
+            id="a" * 32,
+            workflow=True,
+        )
+        with patch.object(flow.Workflow, "fetch", return_value=("main", sha)):
+            response = await bridge.handle(q)
+        self.assertTrue(response["managed"])
+        tree = Path(response["worktree"])
+        (tree / "feature.txt").write_text("work")
+        (tree / (".garage-review-" + q["id"] + ".json")).write_text(
+            json.dumps({"title": "Feature", "files": ["feature.txt"], "tests": "passed"})
+        )
+        with patch.object(
+            flow.Workflow, "publish", return_value="https://github.com/example/project/pull/1"
+        ) as publish:
+            receipt = await bridge.handle(dict(q, op="workflowFinish"))
+            self.assertTrue(receipt["reviewURL"].endswith("/1"))
+            publish.assert_called_once()
+        self.assertFalse((self.repo / "feature.txt").exists())
+        self.assertFalse(flow.Workflow(tree).health()["dirty"])
+        with patch.object(flow.Workflow, "fetch") as fetch:
+            local = await bridge.handle(dict(q, id="b" * 32, workflow=False))
+            self.assertFalse(local["managed"])
+            fetch.assert_not_called()
+
     async def test_folder_choices(self):
         folder = dict(op="folder", path=str(self.repo))
         result = await bridge.handle(folder)
